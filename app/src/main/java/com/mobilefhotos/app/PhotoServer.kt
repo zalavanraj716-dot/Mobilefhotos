@@ -1,8 +1,14 @@
 package com.mobilefhotos.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
 import fi.iki.elonen.NanoHTTPD
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(port) {
     @Volatile var currentUri: Uri? = null
@@ -10,104 +16,111 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var mediaTs: Long = 0L
 
     @Volatile var zoomScale: Float = 1f
-    @Volatile var zoomX: Float = 0.5f
-    @Volatile var zoomY: Float = 0.5f
+    @Volatile var panX: Float = 0f
+    @Volatile var panY: Float = 0f
     @Volatile var rotationDeg: Int = 0
     @Volatile var zoomTs: Long = 0L
 
     @Volatile var isPlaying: Boolean = true
     @Volatile var isMuted: Boolean = false
-    @Volatile var seekPosSec: Float = 0f
+    @Volatile var seekPosMs: Long = 0L
     @Volatile var seekTs: Long = 0L
+
+    @Volatile private var cachedUri: Uri? = null
+    @Volatile private var cachedJpeg: ByteArray? = null
 
     fun setMedia(item: MediaItem) {
         currentUri = item.uri
         isVideo = item.isVideo
-        zoomScale = 1f; zoomX = 0.5f; zoomY = 0.5f; rotationDeg = 0
-        isPlaying = true; seekPosSec = 0f
+        zoomScale = 1f; panX = 0f; panY = 0f; rotationDeg = 0
+        isPlaying = true; seekPosMs = 0L
         val now = System.currentTimeMillis()
         mediaTs = now; zoomTs = now; seekTs = now
     }
 
-    fun setZoom(scale: Float, x: Float, y: Float, rot: Int = rotationDeg) {
-        zoomScale = scale; zoomX = x; zoomY = y; rotationDeg = rot
+    fun setTransform(scale: Float, px: Float, py: Float, rot: Int = rotationDeg) {
+        zoomScale = scale; panX = px; panY = py; rotationDeg = rot
         zoomTs = System.currentTimeMillis()
     }
 
-    fun setVideoState(playing: Boolean, muted: Boolean, seekSec: Float? = null) {
+    fun setVideoState(playing: Boolean, muted: Boolean, seekMs: Long? = null) {
         isPlaying = playing
         isMuted = muted
-        if (seekSec != null) {
-            seekPosSec = seekSec
+        if (seekMs != null) {
+            seekPosMs = seekMs
             seekTs = System.currentTimeMillis()
         }
     }
 
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
-            "/" -> newFixedLengthResponse(Response.Status.OK, "text/html", """
-                <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-                <style>
-                    body{margin:0;background:#050508;display:flex;justify-content:center;align-items:center;height:100vh;width:100vw;overflow:hidden;color:#64FFDA;font-family:sans-serif}
-                    #m{font-size:22px;text-align:center;padding:20px}
-                    #p,#v{width:100vw;height:100vh;object-fit:contain;display:none;transition:transform 0.15s ease-out}
-                </style>
-                </head><body>
-                <div id="m">TV Connected! Phone ma photo ke video open karo...</div>
-                <img id="p"/><video id="v" autoplay playsinline></video>
-                <script>
-                    let mt=0, zt=0, st=0;
-                    const img=document.getElementById('p'), vid=document.getElementById('v'), msg=document.getElementById('m');
-                    setInterval(async()=>{
-                        try{
-                            let r=await(await fetch('/status')).json();
-                            if(r.hasMedia && r.mediaTs!==mt){
-                                mt=r.mediaTs;
-                                msg.style.display='none';
-                                if(r.isVideo){
-                                    img.style.display='none';
-                                    vid.style.display='block';
-                                    vid.src='/media?t='+mt;
-                                    vid.play().catch(()=>{});
-                                }else{
-                                    vid.pause(); vid.style.display='none';
-                                    img.style.display='block';
-                                    img.src='/media?t='+mt;
-                                }
-                            }
-                            if(r.zoomTs!==zt){
-                                zt=r.zoomTs;
-                                const el=r.isVideo?vid:img;
-                                el.style.transformOrigin=(r.x*100)+'% '+(r.y*100)+'%';
-                                el.style.transform='scale('+r.scale+') rotate('+r.rot+'deg)';
-                            }
-                            if(r.isVideo){
-                                vid.muted=r.muted;
-                                if(r.playing && vid.paused) vid.play().catch(()=>{});
-                                if(!r.playing && !vid.paused) vid.pause();
-                                if(r.seekTs!==st){ st=r.seekTs; if(Math.abs(vid.currentTime-r.seekSec)>1.2) vid.currentTime=r.seekSec; }
-                            }
-                        }catch(e){}
-                    },300);
-                </script></body></html>
-            """.trimIndent())
-
             "/status" -> newFixedLengthResponse(
                 Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"x":$zoomX,"y":$zoomY,"rot":$rotationDeg,"playing":$isPlaying,"muted":$isMuted,"seekSec":$seekPosSec,"seekTs":$seekTs}"""
+                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"muted":$isMuted,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
             )
-
-            "/media" -> serveMediaWithRange(session)
-            else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Active")
+            "/media" -> {
+                val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
+                if (isVideo) serveVideoWithRange(session, uri) else serveFastPhoto(uri)
+            }
+            else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Mobilefhotos Server Active")
         }
     }
 
-    private fun serveMediaWithRange(session: IHTTPSession): Response {
-        val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
-        val mime = context.contentResolver.getType(uri) ?: if (isVideo) "video/mp4" else "image/jpeg"
-        val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+    private fun serveFastPhoto(uri: Uri): Response {
+        return try {
+            val bytes = if (cachedUri == uri && cachedJpeg != null) {
+                cachedJpeg!!
+            } else {
+                val encoded = encodeFast1080p(uri)
+                cachedUri = uri
+                cachedJpeg = encoded
+                encoded
+            }
+            newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
+        } catch (e: Exception) {
+            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Photo error")
+        }
+    }
+
+    private fun encodeFast1080p(uri: Uri): ByteArray {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        var sample = 1
+        val maxDim = maxOf(opts.outWidth, opts.outHeight)
+        while (maxDim / sample > 1920) sample *= 2
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+            ?: throw IllegalStateException("Decode failed")
+
+        val orientation = context.contentResolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val deg = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (deg != 0f) {
+            val m = Matrix().apply { postRotate(deg) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            bmp.recycle()
+            bmp = rotated
+        }
+
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun serveVideoWithRange(session: IHTTPSession, uri: Uri): Response {
+        val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+        val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
-        val fileLen = pfd.statSize
+        val fileLen = afd.length
         val range = session.headers["range"]
 
         return if (range != null && range.startsWith("bytes=") && fileLen > 0) {
@@ -115,14 +128,14 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
             val start = parts[0].toLongOrNull() ?: 0L
             val end = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
             val len = (end - start + 1).coerceAtLeast(1)
-            val fis = java.io.FileInputStream(pfd.fileDescriptor)
+            val fis = afd.createInputStream()
             fis.skip(start)
             newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, len).apply {
                 addHeader("Accept-Ranges", "bytes")
                 addHeader("Content-Range", "bytes $start-$end/$fileLen")
             }
         } else {
-            val fis = java.io.FileInputStream(pfd.fileDescriptor)
+            val fis = afd.createInputStream()
             newFixedLengthResponse(Response.Status.OK, mime, fis, fileLen).apply {
                 addHeader("Accept-Ranges", "bytes")
             }

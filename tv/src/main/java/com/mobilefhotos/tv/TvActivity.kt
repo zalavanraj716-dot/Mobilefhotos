@@ -2,61 +2,78 @@ package com.mobilefhotos.tv
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.Gravity
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 class TvActivity : Activity() {
-    private lateinit var webView: WebView
+    private lateinit var root: FrameLayout
+    private lateinit var imageView: ImageView
+    private lateinit var textureView: TextureView
     private lateinit var statusBox: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var ipInput: EditText
-    private val handler = Handler(Looper.getMainLooper())
-    private var currentIp = "192.168.43.1"
-    private var isConnected = false
+    private var player: ExoPlayer? = null
+    private val executor = Executors.newSingleThreadScheduledExecutor()
+
+    @Volatile private var currentIp = "192.168.43.1"
+    private var lastMediaTs = 0L
+    private var lastZoomTs = 0L
+    private var lastSeekTs = 0L
+    private var currentIsVideo = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         currentIp = getGatewayIp()
 
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0A0A0F")) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = false
-            settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            settings.mediaPlaybackRequiresUserGesture = false
-            clearCache(true)
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (isConnected) statusBox.visibility = View.GONE
-                }
-                override fun onReceivedError(view: WebView?, req: WebResourceRequest?, err: WebResourceError?) {
-                    if (req?.isForMainFrame == true) {
-                        isConnected = false
-                        statusBox.visibility = View.VISIBLE
-                        statusText.text = "Phone sathe connect nathi thayu ($currentIp:8080)\nPhone nu Hotspot ane App chalu rakho..."
-                        handler.postDelayed({ if (!isConnected) connectTo(currentIp) }, 3000)
+        imageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+
+        textureView = TextureView(this).apply { visibility = View.GONE }
+
+        player = ExoPlayer.Builder(this).build().apply {
+            repeatMode = Player.REPEAT_MODE_ONE
+            setVideoTextureView(textureView)
+            addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(size: VideoSize) {
+                    if (size.width > 0 && size.height > 0 && root.width > 0 && root.height > 0) {
+                        val videoRatio = size.width.toFloat() / size.height.toFloat()
+                        val screenRatio = root.width.toFloat() / root.height.toFloat()
+                        val lp = FrameLayout.LayoutParams(
+                            if (videoRatio > screenRatio) root.width else (root.height * videoRatio).toInt(),
+                            if (videoRatio > screenRatio) (root.width / videoRatio).toInt() else root.height,
+                            Gravity.CENTER
+                        )
+                        textureView.layoutParams = lp
                     }
                 }
-            }
+            })
         }
 
         statusBox = LinearLayout(this).apply {
@@ -65,54 +82,129 @@ class TvActivity : Activity() {
             setBackgroundColor(Color.parseColor("#0A0A0F"))
             setPadding(48, 48, 48, 48)
         }
-
         statusText = TextView(this).apply {
             text = "Phone sathe connect thai rahyu che ($currentIp)..."
             setTextColor(Color.parseColor("#64FFDA"))
             textSize = 18f
             gravity = Gravity.CENTER
         }
-
         ipInput = EditText(this).apply {
             setText(currentIp)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
-            hint = "Phone IP (e.g. 192.168.43.1)"
             gravity = Gravity.CENTER
         }
-
         val btn = Button(this).apply {
             text = "Connect / Retry"
             setOnClickListener {
                 currentIp = ipInput.text.toString().trim()
-                connectTo(currentIp)
+                lastMediaTs = 0L
+                statusText.text = "Connecting to $currentIp..."
             }
         }
-
         statusBox.addView(statusText)
         statusBox.addView(ipInput)
         statusBox.addView(btn)
-        root.addView(webView)
-        root.addView(statusBox)
+
+        root.addView(imageView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        root.addView(textureView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        root.addView(statusBox, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
 
-        connectTo(currentIp)
+        executor.scheduleWithFixedDelay({ pollPhone() }, 0, 200, TimeUnit.MILLISECONDS)
     }
 
-    private fun connectTo(ip: String) {
-        isConnected = true
-        statusText.text = "Connecting to http://$ip:8080 ..."
-        webView.clearCache(true)
-        webView.loadUrl("http://$ip:8080/")
+    private fun pollPhone() {
+        try {
+            val conn = (URL("http://$currentIp:8080/status").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1000; readTimeout = 1000
+            }
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val json = JSONObject(text)
+            val hasMedia = json.optBoolean("hasMedia", false)
+            val isVideo = json.optBoolean("isVideo", false)
+            val mediaTs = json.optLong("mediaTs", 0L)
+            val zoomTs = json.optLong("zoomTs", 0L)
+            val scale = json.optDouble("scale", 1.0).toFloat()
+            val panX = json.optDouble("panX", 0.0).toFloat()
+            val panY = json.optDouble("panY", 0.0).toFloat()
+            val rot = json.optInt("rot", 0).toFloat()
+            val playing = json.optBoolean("playing", true)
+            val muted = json.optBoolean("muted", false)
+            val seekMs = json.optLong("seekMs", 0L)
+            val seekTs = json.optLong("seekTs", 0L)
+
+            if (!hasMedia) {
+                runOnUiThread {
+                    statusBox.visibility = View.VISIBLE
+                    statusText.text = "Connected! Phone ma photo ke video open karo..."
+                }
+                return
+            }
+
+            if (mediaTs != lastMediaTs) {
+                lastMediaTs = mediaTs
+                currentIsVideo = isVideo
+                val mediaUrl = "http://$currentIp:8080/media?t=$mediaTs"
+                if (isVideo) {
+                    runOnUiThread {
+                        statusBox.visibility = View.GONE
+                        imageView.visibility = View.GONE
+                        textureView.visibility = View.VISIBLE
+                        player?.setMediaItem(MediaItem.fromUri(mediaUrl))
+                        player?.prepare()
+                        player?.playWhenReady = true
+                    }
+                } else {
+                    val bmp = URL(mediaUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                    runOnUiThread {
+                        statusBox.visibility = View.GONE
+                        player?.stop()
+                        textureView.visibility = View.GONE
+                        imageView.visibility = View.VISIBLE
+                        imageView.setImageBitmap(bmp)
+                    }
+                }
+            }
+
+            if (zoomTs != lastZoomTs) {
+                lastZoomTs = zoomTs
+                runOnUiThread {
+                    val v: View = if (currentIsVideo) textureView else imageView
+                    v.scaleX = scale
+                    v.scaleY = scale
+                    v.translationX = panX * root.width
+                    v.translationY = panY * root.height
+                    v.rotation = rot
+                }
+            }
+
+            if (currentIsVideo) {
+                runOnUiThread {
+                    player?.volume = if (muted) 0f else 1f
+                    player?.playWhenReady = playing
+                    if (seekTs != lastSeekTs) {
+                        lastSeekTs = seekTs
+                        val cur = player?.currentPosition ?: 0L
+                        if (abs(cur - seekMs) > 1200) player?.seekTo(seekMs)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            runOnUiThread {
+                if (lastMediaTs == 0L) {
+                    statusBox.visibility = View.VISIBLE
+                    statusText.text = "Phone sathe connect nathi thayu ($currentIp)\nHotspot ane Phone App chalu rakho..."
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        webView.clearCache(true)
-        webView.clearHistory()
-        webView.clearFormData()
+        executor.shutdownNow()
+        player?.release()
         cacheDir.deleteRecursively()
-        webView.destroy()
         super.onDestroy()
     }
 
