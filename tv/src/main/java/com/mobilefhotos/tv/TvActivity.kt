@@ -40,8 +40,11 @@ class TvActivity : Activity() {
     @Volatile private var currentIp = "192.168.43.1"
     private var lastMediaTs = 0L
     private var lastZoomTs = 0L
+    private var lastStateTs = 0L
     private var lastSeekTs = 0L
     private var currentIsVideo = false
+    private var hdLoadedForTs = 0L
+    private var mediaRatio = 1f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,11 +66,11 @@ class TvActivity : Activity() {
             addListener(object : Player.Listener {
                 override fun onVideoSizeChanged(size: VideoSize) {
                     if (size.width > 0 && size.height > 0 && root.width > 0 && root.height > 0) {
-                        val videoRatio = size.width.toFloat() / size.height.toFloat()
+                        mediaRatio = size.width.toFloat() / size.height.toFloat()
                         val screenRatio = root.width.toFloat() / root.height.toFloat()
                         val lp = FrameLayout.LayoutParams(
-                            if (videoRatio > screenRatio) root.width else (root.height * videoRatio).toInt(),
-                            if (videoRatio > screenRatio) (root.width / videoRatio).toInt() else root.height,
+                            if (mediaRatio > screenRatio) root.width else (root.height * mediaRatio).toInt(),
+                            if (mediaRatio > screenRatio) (root.width / mediaRatio).toInt() else root.height,
                             Gravity.CENTER
                         )
                         textureView.layoutParams = lp
@@ -114,6 +117,19 @@ class TvActivity : Activity() {
         executor.scheduleWithFixedDelay({ pollPhone() }, 0, 200, TimeUnit.MILLISECONDS)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (statusBox.visibility != View.VISIBLE) {
+            player?.pause()
+            imageView.visibility = View.GONE
+            textureView.visibility = View.GONE
+            statusBox.visibility = View.VISIBLE
+            statusText.text = "Connected! Phone ma photo ke video open karo..."
+        } else {
+            super.onBackPressed()
+        }
+    }
+
     private fun pollPhone() {
         try {
             val conn = (URL("http://$currentIp:8080/status").openConnection() as HttpURLConnection).apply {
@@ -127,11 +143,12 @@ class TvActivity : Activity() {
             val mediaTs = json.optLong("mediaTs", 0L)
             val zoomTs = json.optLong("zoomTs", 0L)
             val scale = json.optDouble("scale", 1.0).toFloat().coerceIn(1f, 5f)
-            val panX = json.optDouble("panX", 0.0).toFloat()
-            val panY = json.optDouble("panY", 0.0).toFloat()
+            val panX = json.optDouble("panX", 0.0).toFloat().coerceIn(-1f, 1f)
+            val panY = json.optDouble("panY", 0.0).toFloat().coerceIn(-1f, 1f)
             val rot = json.optInt("rot", 0).toFloat()
             val playing = json.optBoolean("playing", true)
             val volume = json.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+            val stateTs = json.optLong("stateTs", 0L)
             val seekMs = json.optLong("seekMs", 0L)
             val seekTs = json.optLong("seekTs", 0L)
 
@@ -152,6 +169,7 @@ class TvActivity : Activity() {
             if (mediaTs != lastMediaTs) {
                 lastMediaTs = mediaTs
                 currentIsVideo = isVideo
+                hdLoadedForTs = 0L
                 val mediaUrl = "http://$currentIp:8080/media?t=$mediaTs"
                 if (isVideo) {
                     runOnUiThread {
@@ -163,10 +181,13 @@ class TvActivity : Activity() {
                         player?.setMediaItem(MediaItem.fromUri(mediaUrl))
                         player?.prepare()
                         player?.volume = volume
-                        player?.playWhenReady = playing
+                        if (playing) player?.play() else player?.pause()
                     }
                 } else {
                     val bmp = URL(mediaUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                    if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                        mediaRatio = bmp.width.toFloat() / bmp.height.toFloat()
+                    }
                     runOnUiThread {
                         statusBox.visibility = View.GONE
                         player?.stop()
@@ -179,31 +200,50 @@ class TvActivity : Activity() {
                 }
             }
 
+            // Upgrade photo sharpness automatically when zoomed
+            if (!currentIsVideo && scale > 1.3f && hdLoadedForTs != lastMediaTs && lastMediaTs != 0L) {
+                hdLoadedForTs = lastMediaTs
+                try {
+                    val hdBmp = URL("http://$currentIp:8080/media?hd=1&t=$lastMediaTs").openStream().use { BitmapFactory.decodeStream(it) }
+                    if (hdBmp != null) {
+                        runOnUiThread { imageView.setImageBitmap(hdBmp) }
+                    }
+                } catch (_: Exception) {}
+            }
+
             if (zoomTs != lastZoomTs) {
                 lastZoomTs = zoomTs
                 runOnUiThread {
                     val v: View = if (currentIsVideo) textureView else imageView
+                    val sw = root.width.toFloat().coerceAtLeast(1f)
+                    val sh = root.height.toFloat().coerceAtLeast(1f)
+                    val screenRatio = sw / sh
+                    val dispW = if (mediaRatio > screenRatio) sw else sh * mediaRatio
+                    val dispH = if (mediaRatio > screenRatio) sw / mediaRatio else sh
+                    val maxX = ((dispW * scale - sw) / 2f).coerceAtLeast(0f)
+                    val maxY = ((dispH * scale - sh) / 2f).coerceAtLeast(0f)
+
                     v.scaleX = scale
                     v.scaleY = scale
-                    val maxX = (v.width * (scale - 1f)) / 2f
-                    val maxY = (v.height * (scale - 1f)) / 2f
-                    v.translationX = if (maxX > 0f) (panX * v.width).coerceIn(-maxX, maxX) else 0f
-                    v.translationY = if (maxY > 0f) (panY * v.height).coerceIn(-maxY, maxY) else 0f
+                    v.translationX = panX * maxX
+                    v.translationY = panY * maxY
                     v.rotation = rot
                 }
             }
 
-            if (currentIsVideo) {
+            if (currentIsVideo && stateTs != lastStateTs) {
+                lastStateTs = stateTs
                 runOnUiThread {
                     player?.volume = volume
-                    if (player?.playWhenReady != playing) {
-                        player?.playWhenReady = playing
-                    }
-                    if (seekTs != lastSeekTs) {
-                        lastSeekTs = seekTs
-                        val cur = player?.currentPosition ?: 0L
-                        if (abs(cur - seekMs) > 1000) player?.seekTo(seekMs)
-                    }
+                    if (playing) player?.play() else player?.pause()
+                }
+            }
+
+            if (currentIsVideo && seekTs != lastSeekTs) {
+                lastSeekTs = seekTs
+                runOnUiThread {
+                    val cur = player?.currentPosition ?: 0L
+                    if (abs(cur - seekMs) > 900) player?.seekTo(seekMs)
                 }
             }
         } catch (_: Exception) {

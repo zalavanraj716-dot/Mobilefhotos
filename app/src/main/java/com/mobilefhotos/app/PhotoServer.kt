@@ -24,10 +24,13 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var isPlaying: Boolean = true
     @Volatile var volume: Float = 1.0f
     @Volatile var seekPosMs: Long = 0L
+    @Volatile var stateTs: Long = 0L
     @Volatile var seekTs: Long = 0L
 
-    @Volatile private var cachedUri: Uri? = null
-    @Volatile private var cachedJpeg: ByteArray? = null
+    @Volatile private var cachedUri1080: Uri? = null
+    @Volatile private var cachedJpeg1080: ByteArray? = null
+    @Volatile private var cachedUriHd: Uri? = null
+    @Volatile private var cachedJpegHd: ByteArray? = null
 
     fun setMedia(item: MediaItem) {
         currentUri = item.uri
@@ -35,13 +38,14 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         zoomScale = 1f; panX = 0f; panY = 0f; rotationDeg = 0
         isPlaying = true; seekPosMs = 0L
         val now = System.currentTimeMillis()
-        mediaTs = now; zoomTs = now; seekTs = now
+        mediaTs = now; zoomTs = now; stateTs = now; seekTs = now
     }
 
     fun clearMedia() {
         currentUri = null
         isPlaying = false
-        mediaTs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        mediaTs = now; stateTs = now
     }
 
     fun setTransform(scale: Float, px: Float, py: Float, rot: Int = rotationDeg) {
@@ -52,9 +56,11 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     fun setVideoState(playing: Boolean, vol: Float, seekMs: Long? = null) {
         isPlaying = playing
         volume = vol.coerceIn(0f, 1f)
+        val now = System.currentTimeMillis()
+        stateTs = now
         if (seekMs != null) {
             seekPosMs = seekMs
-            seekTs = System.currentTimeMillis()
+            seekTs = now
         }
     }
 
@@ -62,21 +68,29 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return when (session.uri) {
             "/status" -> newFixedLengthResponse(
                 Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
+                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
             )
             "/media" -> {
                 val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
-                if (isVideo) serveVideoWithRange(session, uri) else serveFastPhoto(uri)
+                val hd = session.parms["hd"] == "1"
+                if (isVideo) serveVideoWithRange(session, uri) else servePhoto(uri, hd)
             }
             else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Mobilefhotos Server Active")
         }
     }
 
-    private fun serveFastPhoto(uri: Uri): Response {
+    private fun servePhoto(uri: Uri, hd: Boolean): Response {
         return try {
-            val bytes = if (cachedUri == uri && cachedJpeg != null) cachedJpeg!! else {
-                val encoded = encodeFast1080p(uri)
-                cachedUri = uri; cachedJpeg = encoded; encoded
+            val bytes = if (hd) {
+                if (cachedUriHd == uri && cachedJpegHd != null) cachedJpegHd!! else {
+                    val enc = encodePhoto(uri, maxDimTarget = 3840, quality = 94)
+                    cachedUriHd = uri; cachedJpegHd = enc; enc
+                }
+            } else {
+                if (cachedUri1080 == uri && cachedJpeg1080 != null) cachedJpeg1080!! else {
+                    val enc = encodePhoto(uri, maxDimTarget = 1920, quality = 92)
+                    cachedUri1080 = uri; cachedJpeg1080 = enc; enc
+                }
             }
             newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
         } catch (e: Exception) {
@@ -84,12 +98,12 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         }
     }
 
-    private fun encodeFast1080p(uri: Uri): ByteArray {
+    private fun encodePhoto(uri: Uri, maxDimTarget: Int, quality: Int): ByteArray {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         var sample = 1
         val maxDim = maxOf(opts.outWidth, opts.outHeight)
-        while (maxDim / sample > 1920) sample *= 2
+        while (maxDim / (sample * 2) >= maxDimTarget) sample *= 2
 
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
         var bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
@@ -112,7 +126,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         }
 
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
         bmp.recycle()
         return out.toByteArray()
     }

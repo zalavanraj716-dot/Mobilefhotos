@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -51,29 +52,51 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
+import coil.request.ImageRequest
+import coil.size.Size
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var server: PhotoServer? = null
+    private val tvVolumeState = mutableStateOf(1.0f)
+    private val volumeHudTs = mutableStateOf(0L)
+    private val isVideoOpen = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         server = PhotoServer(applicationContext, 8080).apply { try { start() } catch (_: Exception) {} }
-        setContent { MobilefhotosApp(server) }
+        setContent { MobilefhotosApp(server, tvVolumeState, volumeHudTs, isVideoOpen) }
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isVideoOpen.value && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            val delta = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 0.1f else -0.1f
+            val newVol = ((tvVolumeState.value + delta) * 10f).toInt().coerceIn(0, 10) / 10f
+            tvVolumeState.value = newVol
+            volumeHudTs.value = System.currentTimeMillis()
+            server?.let { s -> s.setVideoState(s.isPlaying, newVol) }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() { super.onDestroy(); server?.stop() }
 }
 
 fun formatTime(ms: Int): String {
     val totalSec = (ms / 1000).coerceAtLeast(0)
-    val min = totalSec / 60
-    val sec = totalSec % 60
-    return "$min:${sec.toString().padStart(2, '0')}"
+    return "${totalSec / 60}:${(totalSec % 60).toString().padStart(2, '0')}"
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MobilefhotosApp(server: PhotoServer?) {
+fun MobilefhotosApp(
+    server: PhotoServer?,
+    tvVolumeState: MutableState<Float>,
+    volumeHudTs: MutableState<Long>,
+    isVideoOpen: MutableState<Boolean>
+) {
     val context = LocalContext.current
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
@@ -102,6 +125,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
 
     BackHandler(enabled = selectedIndex != null) {
         selectedIndex = null
+        isVideoOpen.value = false
         server?.clearMedia()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
@@ -113,7 +137,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                 .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp)).padding(14.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Mobilefhotos v3.1", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Text("Mobilefhotos v3.2", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                         Text("TV IP: $ip", color = Color(0xFF64FFDA), fontSize = 13.sp)
                     }
                     Box(Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x3364FFDA))
@@ -143,7 +167,9 @@ fun MobilefhotosApp(server: PhotoServer?) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     itemsIndexed(filtered) { idx, item ->
                         Box(Modifier.aspectRatio(1f).clip(RoundedCornerShape(12.dp)).clickable {
-                            selectedIndex = idx; server?.setMedia(item)
+                            selectedIndex = idx
+                            isVideoOpen.value = item.isVideo
+                            server?.setMedia(item)
                         }) {
                             AsyncImage(model = item.uri, imageLoader = imageLoader, contentDescription = null,
                                 contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -167,11 +193,22 @@ fun MobilefhotosApp(server: PhotoServer?) {
             var isLandscape by remember { mutableStateOf(false) }
             var tvRot by remember { mutableStateOf(0) }
             var showUi by remember { mutableStateOf(true) }
+            var showVolHud by remember { mutableStateOf(false) }
+
+            LaunchedEffect(volumeHudTs.value) {
+                if (volumeHudTs.value > 0L) {
+                    showVolHud = true
+                    delay(1500)
+                    showVolHud = false
+                }
+            }
 
             LaunchedEffect(pager.currentPage) {
                 if (filtered.isNotEmpty()) {
+                    val curItem = filtered[pager.currentPage]
+                    isVideoOpen.value = curItem.isVideo
                     scale = 1f; offX = 0f; offY = 0f; tvRot = 0
-                    server?.setMedia(filtered[pager.currentPage])
+                    server?.setMedia(curItem)
                 }
             }
 
@@ -179,15 +216,21 @@ fun MobilefhotosApp(server: PhotoServer?) {
                 HorizontalPager(state = pager, userScrollEnabled = scale <= 1.02f, modifier = Modifier.fillMaxSize()) { p ->
                     val item = filtered[p]
                     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+                    var mediaRatio by remember { mutableStateOf(1f) }
 
-                    fun syncTv() {
-                        val maxX = (boxSize.width * (scale - 1f)) / 2f
-                        val maxY = (boxSize.height * (scale - 1f)) / 2f
+                    fun clampAndSync() {
+                        val bw = boxSize.width.toFloat().coerceAtLeast(1f)
+                        val bh = boxSize.height.toFloat().coerceAtLeast(1f)
+                        val boxRatio = bw / bh
+                        val dispW = if (mediaRatio > boxRatio) bw else bh * mediaRatio
+                        val dispH = if (mediaRatio > boxRatio) bw / mediaRatio else bh
+                        val maxX = ((dispW * scale - bw) / 2f).coerceAtLeast(0f)
+                        val maxY = ((dispH * scale - bh) / 2f).coerceAtLeast(0f)
                         offX = if (maxX > 0f) offX.coerceIn(-maxX, maxX) else 0f
                         offY = if (maxY > 0f) offY.coerceIn(-maxY, maxY) else 0f
-                        val nx = if (boxSize.width > 0) offX / boxSize.width else 0f
-                        val ny = if (boxSize.height > 0) offY / boxSize.height else 0f
-                        server?.setTransform(scale, nx, ny, tvRot)
+                        val normX = if (maxX > 0f) (offX / maxX).coerceIn(-1f, 1f) else 0f
+                        val normY = if (maxY > 0f) (offY / maxY).coerceIn(-1f, 1f) else 0f
+                        server?.setTransform(scale, normX, normY, tvRot)
                     }
 
                     Box(Modifier.fillMaxSize().clipToBounds().onSizeChanged { boxSize = it }
@@ -208,7 +251,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                                         } else {
                                             scale = 1f; offX = 0f; offY = 0f
                                         }
-                                        syncTv()
+                                        clampAndSync()
                                         event.changes.forEach { it.consume() }
                                     }
                                 } while (event.changes.any { it.pressed })
@@ -217,19 +260,30 @@ fun MobilefhotosApp(server: PhotoServer?) {
 
                         if (item.isVideo) {
                             VideoPlayerSynced(
-                                uri = item.uri, server = server, scale = scale, offX = offX, offY = offY,
+                                uri = item.uri, server = server, tvVolume = tvVolumeState.value,
+                                scale = scale, offX = offX, offY = offY,
                                 isActive = p == pager.currentPage, showUi = showUi,
                                 onToggleUi = { showUi = !showUi },
+                                onVideoRatio = { r -> mediaRatio = r },
                                 onPrev = { if (pager.currentPage > 0) scope.launch { pager.animateScrollToPage(pager.currentPage - 1) } },
                                 onNext = { if (pager.currentPage < filtered.lastIndex) scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
                                 onDoubleTapCenter = {
                                     if (scale > 1.1f) { scale = 1f; offX = 0f; offY = 0f } else { scale = 2.5f }
-                                    syncTv()
+                                    clampAndSync()
                                 }
                             )
                         } else {
+                            val req = remember(item.uri) {
+                                ImageRequest.Builder(context).data(item.uri).size(Size.ORIGINAL).build()
+                            }
                             AsyncImage(
-                                model = item.uri, contentDescription = null, contentScale = ContentScale.Fit,
+                                model = req, contentDescription = null, contentScale = ContentScale.Fit,
+                                onSuccess = { state ->
+                                    val d = state.result.drawable
+                                    if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                                        mediaRatio = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                                    }
+                                },
                                 modifier = Modifier.fillMaxSize()
                                     .pointerInput(p) {
                                         detectTapGestures(
@@ -242,7 +296,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                                                     offX = ((boxSize.width / 2f) - tap.x) * 1.4f
                                                     offY = ((boxSize.height / 2f) - tap.y) * 1.4f
                                                 }
-                                                syncTv()
+                                                clampAndSync()
                                             }
                                         )
                                     }
@@ -257,11 +311,22 @@ fun MobilefhotosApp(server: PhotoServer?) {
                     }
                 }
 
+                if (showVolHud) {
+                    Box(Modifier.align(Alignment.TopCenter).padding(top = 72.dp).clip(RoundedCornerShape(50))
+                        .background(Color(0xCC000000)).border(1.dp, Color(0xFF64FFDA), RoundedCornerShape(50))
+                        .padding(horizontal = 20.dp, vertical = 8.dp)) {
+                        val pct = (tvVolumeState.value * 100).toInt()
+                        Text(if (pct == 0) "🔇 TV Volume: 0%" else "🔊 TV Volume: $pct%",
+                            color = Color(0xFF64FFDA), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                }
+
                 if (showUi) {
                     Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(16.dp), Arrangement.SpaceBetween) {
                         Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
                             .clickable {
                                 selectedIndex = null
+                                isVideoOpen.value = false
                                 server?.clearMedia()
                                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             }.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -299,18 +364,18 @@ fun MobilefhotosApp(server: PhotoServer?) {
 
 @Composable
 fun VideoPlayerSynced(
-    uri: Uri, server: PhotoServer?, scale: Float, offX: Float, offY: Float,
-    isActive: Boolean, showUi: Boolean, onToggleUi: () -> Unit,
+    uri: Uri, server: PhotoServer?, tvVolume: Float, scale: Float, offX: Float, offY: Float,
+    isActive: Boolean, showUi: Boolean, onToggleUi: () -> Unit, onVideoRatio: (Float) -> Unit,
     onPrev: () -> Unit, onNext: () -> Unit, onDoubleTapCenter: () -> Unit
 ) {
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
-    var tvVolume by remember { mutableStateOf(1.0f) } // 1.0 = 100% of TV remote volume
     var posMs by remember { mutableStateOf(0) }
     var durMs by remember { mutableStateOf(1) }
     var boxW by remember { mutableStateOf(1) }
 
-    LaunchedEffect(isActive, isPlaying) {
+    LaunchedEffect(isActive) {
+        if (!isActive) videoViewRef?.pause()
         while (isActive) {
             videoViewRef?.let { vv ->
                 if (vv.duration > 0) durMs = vv.duration
@@ -345,7 +410,10 @@ fun VideoPlayerSynced(
                     setVideoURI(uri)
                     setOnPreparedListener { mp ->
                         mp.isLooping = true
-                        mp.setVolume(0f, 0f) // Audio plays cleanly on TV
+                        mp.setVolume(0f, 0f)
+                        if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                            onVideoRatio(mp.videoWidth.toFloat() / mp.videoHeight.toFloat())
+                        }
                         durMs = mp.duration.coerceAtLeast(1)
                         start()
                     }
@@ -361,7 +429,6 @@ fun VideoPlayerSynced(
         )
 
         if (showUi) {
-            // Center Controls: Previous | Play/Pause | Next
             Row(
                 modifier = Modifier.align(Alignment.Center),
                 horizontalArrangement = Arrangement.spacedBy(36.dp),
@@ -385,11 +452,9 @@ fun VideoPlayerSynced(
                 }
             }
 
-            // Bottom Controls: Time + White Seekbar + Relative TV Volume (0-100%)
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
                 .padding(horizontal = 16.dp, vertical = 14.dp)) {
-
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                     Text(formatTime(posMs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Text(formatTime(durMs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -408,28 +473,6 @@ fun VideoPlayerSynced(
                         inactiveTrackColor = Color(0x55FFFFFF)
                     )
                 )
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (tvVolume == 0f) "🔇 0%" else "🔊 ${(tvVolume * 100).toInt()}%",
-                        color = Color(0xFF64FFDA), fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.width(64.dp).clickable {
-                            tvVolume = if (tvVolume > 0f) 0f else 1f
-                            server?.setVideoState(isPlaying, tvVolume)
-                        })
-                    Slider(
-                        value = tvVolume,
-                        onValueChange = { v ->
-                            tvVolume = v
-                            server?.setVideoState(isPlaying, tvVolume)
-                        },
-                        valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color(0xFF64FFDA),
-                            activeTrackColor = Color(0xFF64FFDA),
-                            inactiveTrackColor = Color(0x44FFFFFF)
-                        )
-                    )
-                }
             }
         }
     }
