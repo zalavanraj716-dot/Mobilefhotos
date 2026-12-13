@@ -15,7 +15,8 @@ data class MediaItem(
     val uri: Uri,
     val isVideo: Boolean,
     val folder: String,
-    val dateAdded: Long
+    val dateAdded: Long,
+    val size: Long
 )
 
 fun requiredPermissions(): Array<String> {
@@ -38,17 +39,20 @@ fun loadAllMedia(context: Context): List<MediaItem> {
         val proj = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
-            MediaStore.MediaColumns.DATE_ADDED
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.SIZE
         )
         context.contentResolver.query(contentUri, proj, null, null, null)?.use { c ->
             val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val folderCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
             val dateCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+            val sizeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
             while (c.moveToNext()) {
                 val id = c.getLong(idCol)
                 val folder = c.getString(folderCol) ?: "Other"
                 val date = c.getLong(dateCol)
-                list.add(MediaItem(ContentUris.withAppendedId(contentUri, id), isVideo, folder, date))
+                val sz = c.getLong(sizeCol)
+                list.add(MediaItem(ContentUris.withAppendedId(contentUri, id), isVideo, folder, date, sz))
             }
         }
     }

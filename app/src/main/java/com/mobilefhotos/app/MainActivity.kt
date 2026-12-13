@@ -25,9 +25,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +62,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+enum class SortMode(val label: String) {
+    NEWEST("Newest"),
+    OLDEST("Oldest"),
+    LARGEST("Largest"),
+    SMALLEST("Smallest")
+}
+
+enum class MediaFilter(val label: String) {
+    ALL("All"),
+    VIDEOS("Videos"),
+    PHOTOS("Photos")
+}
 
 class MainActivity : ComponentActivity() {
     private var server: PhotoServer? = null
@@ -109,14 +121,16 @@ fun MobilefhotosApp(
     val scope = rememberCoroutineScope()
     val isDark = isSystemInDarkTheme()
 
-    val bgColor = if (isDark) Color(0xFF0B0C10) else Color(0xFFF5F6FA)
-    val cardBg = if (isDark) Color(0xFF161822) else Color(0xFFFFFFFF)
+    val bgColor = if (isDark) Color(0xFF000000) else Color(0xFFF5F6FA)
+    val cardBg = if (isDark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF)
+    val sheetBg = if (isDark) Color(0xFF222226) else Color(0xFFFFFFFF)
     val cardBorder = if (isDark) Color(0x28FFFFFF) else Color(0x1A000000)
     val textPrimary = if (isDark) Color(0xFFF5F6FA) else Color(0xFF12141A)
     val textSecondary = if (isDark) Color(0xFF9AA0B4) else Color(0xFF5F667A)
     val accentColor = if (isDark) Color(0xFF0A84FF) else Color(0xFF007AFF)
-    val chipBg = if (isDark) Color(0xFF1D202C) else Color(0xFFE8ECF4)
-    val ipPillBg = if (isDark) Color(0x220A84FF) else Color(0x18007AFF)
+    val pillBg = if (isDark) Color(0xE6252529) else Color(0xF2FFFFFF)
+    val pillActive = if (isDark) Color(0xFF3A3A40) else Color(0xFFE5ECFF)
+    val iconCircleBg = if (isDark) Color(0xFF333338) else Color(0xFFEDEFF5)
 
     val imageLoader = remember {
         ImageLoader.Builder(context)
@@ -127,7 +141,11 @@ fun MobilefhotosApp(
     }
 
     var allMedia by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var selectedFolder by remember { mutableStateOf("All") }
+    var currentTab by remember { mutableStateOf("Pictures") }
+    var openedAlbum by remember { mutableStateOf<String?>(null) }
+    var mediaFilter by remember { mutableStateOf(MediaFilter.ALL) }
+    var sortMode by remember { mutableStateOf(SortMode.NEWEST) }
+    var showMenuSheet by remember { mutableStateOf(false) }
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
     var hasPerm by remember { mutableStateOf(checkPermission(context)) }
     var gridColumns by remember { mutableStateOf(3) }
@@ -146,117 +164,169 @@ fun MobilefhotosApp(
         }
     }
 
-    val folders = remember(allMedia) { listOf("All") + allMedia.map { it.folder }.distinct() }
-    val filtered = remember(allMedia, selectedFolder) {
-        if (selectedFolder == "All") allMedia else allMedia.filter { it.folder == selectedFolder }
+    val displayedMedia = remember(allMedia, openedAlbum, mediaFilter, sortMode) {
+        var list = allMedia
+        if (openedAlbum != null && openedAlbum != "Recent") {
+            list = list.filter { it.folder == openedAlbum }
+        }
+        list = when (mediaFilter) {
+            MediaFilter.ALL -> list
+            MediaFilter.VIDEOS -> list.filter { it.isVideo }
+            MediaFilter.PHOTOS -> list.filter { !it.isVideo }
+        }
+        when (sortMode) {
+            SortMode.NEWEST -> list.sortedByDescending { it.dateAdded }
+            SortMode.OLDEST -> list.sortedBy { it.dateAdded }
+            SortMode.LARGEST -> list.sortedByDescending { it.size }
+            SortMode.SMALLEST -> list.sortedBy { it.size }
+        }
     }
 
-    BackHandler(enabled = selectedIndex != null) {
-        selectedIndex = null
-        isVideoOpen.value = false
-        server?.clearMedia()
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    val albumList = remember(allMedia) {
+        val grouped = allMedia.groupBy { it.folder }
+        val list = mutableListOf<Pair<String, List<MediaItem>>>()
+        if (allMedia.isNotEmpty()) list.add("Recent" to allMedia)
+        grouped.entries.sortedByDescending { it.value.size }.forEach { list.add(it.key to it.value) }
+        list
+    }
+
+    BackHandler(enabled = selectedIndex != null || showMenuSheet || openedAlbum != null) {
+        when {
+            selectedIndex != null -> {
+                selectedIndex = null
+                isVideoOpen.value = false
+                server?.clearMedia()
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            showMenuSheet -> showMenuSheet = false
+            openedAlbum != null -> openedAlbum = null
+        }
     }
 
     Box(Modifier.fillMaxSize().background(bgColor)) {
         Column(Modifier.fillMaxSize()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(cardBg)
-                    .border(1.dp, cardBorder, RoundedCornerShape(22.dp))
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            // Top Bar
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                Arrangement.SpaceBetween, Alignment.CenterVertically
             ) {
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    Column {
-                        Text("Photos", color = textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                        Text("${filtered.size} items", color = textSecondary, fontSize = 12.sp)
-                    }
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(ipPillBg)
-                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(50))
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("TV • $ip", color = accentColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(folders, key = { it }) { folder ->
-                    val active = folder == selectedFolder
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(if (active) accentColor else chipBg)
-                            .clickable { selectedFolder = folder }
-                            .padding(horizontal = 15.dp, vertical = 8.dp)
-                    ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (openedAlbum != null) {
                         Text(
-                            folder,
-                            color = if (active) Color.White else textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                            "← ",
+                            color = textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { openedAlbum = null }.padding(end = 6.dp)
                         )
                     }
+                    Column {
+                        val title = when {
+                            openedAlbum != null -> openedAlbum!!
+                            currentTab == "Albums" -> "Albums"
+                            mediaFilter == MediaFilter.VIDEOS -> "Videos"
+                            mediaFilter == MediaFilter.PHOTOS -> "Photos"
+                            else -> "Pictures"
+                        }
+                        Text(title, color = textPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        val sub = if (currentTab == "Albums" && openedAlbum == null) {
+                            "${albumList.size} albums"
+                        } else {
+                            "${displayedMedia.size} items • ${sortMode.label}"
+                        }
+                        Text(sub, color = textSecondary, fontSize = 12.sp)
+                    }
+                }
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(accentColor.copy(alpha = 0.16f))
+                        .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(50))
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Text("TV • $ip", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Spacer(Modifier.height(10.dp))
 
-            if (hasPerm) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                var cumulativeZoom = 1f
-                                do {
-                                    val event = awaitPointerEvent()
-                                    val pointers = event.changes.count { it.pressed }
-                                    if (pointers >= 2) {
-                                        cumulativeZoom *= event.calculateZoom()
-                                        if (cumulativeZoom > 1.22f && gridColumns > 2) {
-                                            gridColumns -= 1
-                                            cumulativeZoom = 1f
-                                        } else if (cumulativeZoom < 0.80f && gridColumns < 5) {
-                                            gridColumns += 1
-                                            cumulativeZoom = 1f
-                                        }
-                                        event.changes.forEach { it.consume() }
-                                    }
-                                } while (event.changes.any { it.pressed })
+            if (!hasPerm) {
+                Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    Text("Gallery permission aapo", color = textPrimary)
+                }
+            } else if (currentTab == "Albums" && openedAlbum == null) {
+                // Samsung-style 3-column Albums Grid
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(albumList, key = { it.first }) { (name, itemsInAlbum) ->
+                        val cover = itemsInAlbum.firstOrNull()
+                        val req = remember(cover?.uri) {
+                            ImageRequest.Builder(context).data(cover?.uri).size(260).crossfade(false).build()
+                        }
+                        Box(
+                            Modifier.aspectRatio(0.88f).clip(RoundedCornerShape(16.dp))
+                                .background(cardBg)
+                                .clickable { openedAlbum = name }
+                        ) {
+                            if (cover != null) {
+                                AsyncImage(
+                                    model = req, imageLoader = imageLoader, contentDescription = null,
+                                    contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Box(
+                                Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(listOf(Color.Transparent, Color(0xBB000000)), startY = 120f)
+                                )
+                            )
+                            Column(
+                                Modifier.align(Alignment.BottomCenter).padding(horizontal = 6.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${itemsInAlbum.size}", color = Color(0xCCFFFFFF), fontSize = 11.sp)
                             }
                         }
+                    }
+                }
+            } else {
+                // Pictures / Opened Album Grid with Pinch-to-Zoom Columns
+                Box(
+                    Modifier.fillMaxSize().pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var cumulativeZoom = 1f
+                            do {
+                                val event = awaitPointerEvent()
+                                val pointers = event.changes.count { it.pressed }
+                                if (pointers >= 2) {
+                                    cumulativeZoom *= event.calculateZoom()
+                                    if (cumulativeZoom > 1.22f && gridColumns > 2) {
+                                        gridColumns -= 1; cumulativeZoom = 1f
+                                    } else if (cumulativeZoom < 0.80f && gridColumns < 5) {
+                                        gridColumns += 1; cumulativeZoom = 1f
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
                 ) {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(gridColumns),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 4) 3.dp else 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 4) 3.dp else 6.dp),
+                        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 96.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 4) 2.dp else 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 4) 2.dp else 4.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        itemsIndexed(filtered, key = { _, item -> item.uri.toString() }) { idx, item ->
+                        itemsIndexed(displayedMedia, key = { _, item -> item.uri.toString() }) { idx, item ->
                             val thumbReq = remember(item.uri) {
-                                ImageRequest.Builder(context)
-                                    .data(item.uri)
-                                    .size(260)
-                                    .crossfade(false)
-                                    .build()
+                                ImageRequest.Builder(context).data(item.uri).size(260).crossfade(false).build()
                             }
-                            val corner = if (gridColumns >= 4) 6.dp else 12.dp
                             Box(
-                                Modifier
-                                    .aspectRatio(1f)
-                                    .clip(RoundedCornerShape(corner))
-                                    .background(chipBg)
+                                Modifier.aspectRatio(1f)
+                                    .clip(RoundedCornerShape(if (gridColumns >= 4) 4.dp else 8.dp))
+                                    .background(cardBg)
                                     .clickable {
                                         selectedIndex = idx
                                         isVideoOpen.value = item.isVideo
@@ -264,19 +334,13 @@ fun MobilefhotosApp(
                                     }
                             ) {
                                 AsyncImage(
-                                    model = thumbReq,
-                                    imageLoader = imageLoader,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
+                                    model = thumbReq, imageLoader = imageLoader, contentDescription = null,
+                                    contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
                                 )
                                 if (item.isVideo) {
                                     Box(
-                                        Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(5.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(Color(0xB3000000))
+                                        Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                                            .clip(RoundedCornerShape(6.dp)).background(Color(0xB3000000))
                                             .padding(horizontal = 5.dp, vertical = 2.dp)
                                     ) {
                                         Text("▶", color = Color.White, fontSize = 10.sp)
@@ -286,14 +350,119 @@ fun MobilefhotosApp(
                         }
                     }
                 }
-            } else {
-                Box(Modifier.fillMaxSize(), Alignment.Center) {
-                    Text("Gallery permission aapo", color = textPrimary)
+            }
+        }
+
+        // Floating Bottom Navigation Pill (Pictures | Albums | Menu)
+        if (selectedIndex == null) {
+            Row(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(pillBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(50))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf("Pictures" to "🖼", "Albums" to "📁", "Menu" to "☰").forEach { (tab, icon) ->
+                    val active = (tab == currentTab && !showMenuSheet) || (tab == "Menu" && showMenuSheet)
+                    Column(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(if (active) pillActive else Color.Transparent)
+                            .clickable {
+                                if (tab == "Menu") {
+                                    showMenuSheet = !showMenuSheet
+                                } else {
+                                    showMenuSheet = false
+                                    currentTab = tab
+                                    openedAlbum = null
+                                }
+                            }
+                            .padding(horizontal = 22.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(icon, fontSize = 16.sp)
+                        Text(tab, color = if (active) accentColor else textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Menu Bottom Sheet (Videos, Photos, Recent, Sort by Date & Size)
+        if (showMenuSheet && selectedIndex == null) {
+            Box(
+                Modifier.fillMaxSize().background(Color(0x88000000))
+                    .clickable { showMenuSheet = false }
+            ) {
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(14.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(sheetBg)
+                        .border(1.dp, cardBorder, RoundedCornerShape(26.dp))
+                        .clickable(enabled = false) {}
+                        .padding(20.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
+                        listOf(
+                            Triple("Videos", "▶", MediaFilter.VIDEOS),
+                            Triple("Photos", "🖼", MediaFilter.PHOTOS),
+                            Triple("Recent", "🕒", MediaFilter.ALL)
+                        ).forEach { (label, ico, filt) ->
+                            val sel = mediaFilter == filt
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    mediaFilter = filt
+                                    currentTab = "Pictures"
+                                    openedAlbum = null
+                                    showMenuSheet = false
+                                }
+                            ) {
+                                Box(
+                                    Modifier.size(52.dp).clip(CircleShape)
+                                        .background(if (sel) accentColor else iconCircleBg),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(ico, color = if (sel) Color.White else textPrimary, fontSize = 20.sp)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(label, color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+                    Text("Sort by (Date & Size)", color = textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+                        SortMode.values().forEach { mode ->
+                            val sel = sortMode == mode
+                            Box(
+                                Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                                    .background(if (sel) accentColor else iconCircleBg)
+                                    .clickable {
+                                        sortMode = mode
+                                        showMenuSheet = false
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    mode.label,
+                                    color = if (sel) Color.White else textPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
         selectedIndex?.let { start ->
-            val pager = rememberPagerState(initialPage = start) { filtered.size }
+            val pager = rememberPagerState(initialPage = start) { displayedMedia.size }
             var scale by remember { mutableStateOf(1f) }
             var offX by remember { mutableStateOf(0f) }
             var offY by remember { mutableStateOf(0f) }
@@ -312,8 +481,8 @@ fun MobilefhotosApp(
             }
 
             LaunchedEffect(pager.currentPage) {
-                if (filtered.isNotEmpty()) {
-                    val curItem = filtered[pager.currentPage]
+                if (displayedMedia.isNotEmpty()) {
+                    val curItem = displayedMedia[pager.currentPage]
                     isVideoOpen.value = curItem.isVideo
                     scale = 1f; offX = 0f; offY = 0f; tvRot = 0; isScrubbing = false
                     server?.setMedia(curItem)
@@ -326,7 +495,7 @@ fun MobilefhotosApp(
                     userScrollEnabled = scale <= 1.02f && !isScrubbing,
                     modifier = Modifier.fillMaxSize()
                 ) { p ->
-                    val item = filtered[p]
+                    val item = displayedMedia[p]
                     var boxSize by remember { mutableStateOf(IntSize.Zero) }
                     var mediaRatio by remember { mutableStateOf(1f) }
 
@@ -346,10 +515,7 @@ fun MobilefhotosApp(
                     }
 
                     Box(
-                        Modifier
-                            .fillMaxSize()
-                            .clipToBounds()
-                            .onSizeChanged { boxSize = it }
+                        Modifier.fillMaxSize().clipToBounds().onSizeChanged { boxSize = it }
                             .pointerInput(p) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
@@ -384,7 +550,7 @@ fun MobilefhotosApp(
                                 onVideoRatio = { r -> mediaRatio = r },
                                 onScrubbingChange = { s -> isScrubbing = s },
                                 onPrev = { if (pager.currentPage > 0) scope.launch { pager.animateScrollToPage(pager.currentPage - 1) } },
-                                onNext = { if (pager.currentPage < filtered.lastIndex) scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
+                                onNext = { if (pager.currentPage < displayedMedia.lastIndex) scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
                                 onDoubleTapCenter = {
                                     if (scale > 1.1f) { scale = 1f; offX = 0f; offY = 0f } else { scale = 2.5f }
                                     clampAndSync()
@@ -598,41 +764,27 @@ fun VideoPlayerSynced(
             }
 
             Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 if (isDragging) {
                     Box(
-                        Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xE6111111))
+                        Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(14.dp)).background(Color(0xE6111111))
                             .border(1.5.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
                             .padding(6.dp)
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             previewBmp?.let { bmp ->
                                 Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = null,
+                                    bitmap = bmp.asImageBitmap(), contentDescription = null,
                                     contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .width(150.dp)
-                                        .height(92.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                    modifier = Modifier.width(150.dp).height(92.dp).clip(RoundedCornerShape(10.dp))
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                "${formatTime(dragPosMs)} / ${formatTime(durMs)}",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Text("${formatTime(dragPosMs)} / ${formatTime(durMs)}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -645,10 +797,7 @@ fun VideoPlayerSynced(
                 Slider(
                     value = displayPos.toFloat().coerceIn(0f, durMs.toFloat()),
                     onValueChange = { v ->
-                        if (!isDragging) {
-                            isDragging = true
-                            onScrubbingChange(true)
-                        }
+                        if (!isDragging) { isDragging = true; onScrubbingChange(true) }
                         dragPosMs = v.toInt()
                     },
                     onValueChangeFinished = {
@@ -660,9 +809,7 @@ fun VideoPlayerSynced(
                     },
                     valueRange = 0f..durMs.toFloat(),
                     colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color(0x55FFFFFF)
+                        thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color(0x55FFFFFF)
                     )
                 )
             }
