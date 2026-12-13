@@ -137,7 +137,7 @@ fun MobilefhotosApp(
                 .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp)).padding(14.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Mobilefhotos v3.3", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Text("Mobilefhotos v3.4", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                         Text("TV IP: $ip", color = Color(0xFF64FFDA), fontSize = 13.sp)
                     }
                     Box(Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x3364FFDA))
@@ -371,6 +371,7 @@ fun VideoPlayerSynced(
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
     var posMs by remember { mutableStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
     var durMs by remember { mutableStateOf(1) }
     var boxW by remember { mutableStateOf(1) }
 
@@ -379,7 +380,7 @@ fun VideoPlayerSynced(
         while (isActive) {
             videoViewRef?.let { vv ->
                 if (vv.duration > 0) durMs = vv.duration
-                posMs = vv.currentPosition
+                if (!isDragging) posMs = vv.currentPosition
             }
             delay(300)
         }
@@ -461,8 +462,9 @@ fun VideoPlayerSynced(
                 }
                 Slider(
                     value = posMs.toFloat().coerceIn(0f, durMs.toFloat()),
-                    onValueChange = { v -> posMs = v.toInt() },
+                    onValueChange = { v -> isDragging = true; posMs = v.toInt() },
                     onValueChangeFinished = {
+                        isDragging = false
                         videoViewRef?.seekTo(posMs)
                         server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
                     },

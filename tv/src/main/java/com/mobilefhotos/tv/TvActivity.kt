@@ -19,6 +19,7 @@ import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -38,9 +39,9 @@ class TvActivity : Activity() {
     private val imgExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile private var currentIp = "192.168.43.1"
+    @Volatile private var ignoredMediaTs = 0L
     private var lastMediaTs = 0L
     private var lastZoomTs = 0L
-    private var lastStateTs = 0L
     private var lastSeekTs = 0L
     private var currentIsVideo = false
     private var hdLoadedForTs = 0L
@@ -62,20 +63,25 @@ class TvActivity : Activity() {
 
         textureView = TextureView(this).apply { visibility = View.GONE }
 
-        player = ExoPlayer.Builder(this).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            setVideoTextureView(textureView)
-            addListener(object : Player.Listener {
-                override fun onVideoSizeChanged(size: VideoSize) {
-                    if (size.width > 0 && size.height > 0) {
-                        mediaRatio = size.width.toFloat() / size.height.toFloat()
-                        applyViewBounds(textureView, currentRot)
-                    }
-                }
-            })
-        }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2500, 15000, 1000, 2000)
+            .build()
 
-        // Clean White Loading Screen (No EditText / No Keyboard)
+        player = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
+            .build().apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                setVideoTextureView(textureView)
+                addListener(object : Player.Listener {
+                    override fun onVideoSizeChanged(size: VideoSize) {
+                        if (size.width > 0 && size.height > 0) {
+                            mediaRatio = size.width.toFloat() / size.height.toFloat()
+                            applyViewBounds(textureView, currentRot)
+                        }
+                    }
+                })
+            }
+
         loadingBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -101,7 +107,7 @@ class TvActivity : Activity() {
         root.addView(loadingBox, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
 
-        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 250, TimeUnit.MILLISECONDS)
+        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 100, TimeUnit.MILLISECONDS)
     }
 
     private fun applyViewBounds(v: View, rot: Int) {
@@ -121,11 +127,16 @@ class TvActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (loadingBox.visibility != View.VISIBLE) {
-            player?.pause()
+            ignoredMediaTs = lastMediaTs
+            lastMediaTs = 0L
+            lastZoomTs = 0L
+            lastSeekTs = 0L
+            currentIsVideo = false
+            player?.stop()
             imageView.visibility = View.GONE
             textureView.visibility = View.GONE
             loadingBox.visibility = View.VISIBLE
-            statusText.text = "Phone ma photo ke video open karo..."
+            statusText.text = "Connected • Phone ma navo photo ke video open karo"
         } else {
             super.onBackPressed()
         }
@@ -133,9 +144,8 @@ class TvActivity : Activity() {
 
     private fun pollPhone() {
         try {
-            currentIp = getGatewayIp()
             val conn = (URL("http://$currentIp:8080/status").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 800; readTimeout = 800
+                connectTimeout = 600; readTimeout = 600
             }
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()
@@ -150,14 +160,14 @@ class TvActivity : Activity() {
             val rot = json.optInt("rot", 0)
             val playing = json.optBoolean("playing", true)
             val volume = json.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
-            val stateTs = json.optLong("stateTs", 0L)
             val seekMs = json.optLong("seekMs", 0L)
             val seekTs = json.optLong("seekTs", 0L)
 
-            if (!hasMedia) {
+            if (!hasMedia || (ignoredMediaTs != 0L && mediaTs == ignoredMediaTs)) {
                 runOnUiThread {
                     if (lastMediaTs != 0L) {
                         lastMediaTs = 0L
+                        currentIsVideo = false
                         player?.stop()
                         imageView.visibility = View.GONE
                         textureView.visibility = View.GONE
@@ -166,6 +176,10 @@ class TvActivity : Activity() {
                     statusText.text = "Connected • Phone ma photo ke video open karo"
                 }
                 return
+            }
+
+            if (ignoredMediaTs != 0L && mediaTs != ignoredMediaTs) {
+                ignoredMediaTs = 0L
             }
 
             if (mediaTs != lastMediaTs) {
@@ -185,7 +199,7 @@ class TvActivity : Activity() {
                         player?.setMediaItem(MediaItem.fromUri(mediaUrl))
                         player?.prepare()
                         player?.volume = volume
-                        if (playing) player?.play() else player?.pause()
+                        player?.playWhenReady = playing
                     }
                 } else {
                     imgExecutor.execute {
@@ -244,22 +258,19 @@ class TvActivity : Activity() {
                 }
             }
 
-            if (currentIsVideo && stateTs != lastStateTs) {
-                lastStateTs = stateTs
+            if (currentIsVideo) {
                 runOnUiThread {
-                    player?.volume = volume
-                    if (playing) player?.play() else player?.pause()
-                }
-            }
-
-            if (currentIsVideo && seekTs != lastSeekTs) {
-                lastSeekTs = seekTs
-                runOnUiThread {
-                    val cur = player?.currentPosition ?: 0L
-                    if (abs(cur - seekMs) > 900) player?.seekTo(seekMs)
+                    if (player?.volume != volume) player?.volume = volume
+                    if (player?.playWhenReady != playing) player?.playWhenReady = playing
+                    if (seekTs != lastSeekTs) {
+                        lastSeekTs = seekTs
+                        val cur = player?.currentPosition ?: 0L
+                        if (abs(cur - seekMs) > 800) player?.seekTo(seekMs)
+                    }
                 }
             }
         } catch (_: Exception) {
+            currentIp = getGatewayIp()
             runOnUiThread {
                 if (lastMediaTs == 0L) {
                     loadingBox.visibility = View.VISIBLE

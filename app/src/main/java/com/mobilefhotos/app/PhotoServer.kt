@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import fi.iki.elonen.NanoHTTPD
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
@@ -139,21 +140,33 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                 ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
             val fileLen = pfd.statSize
             val range = session.headers["range"]
-            val fis = FileInputStream(pfd.fileDescriptor)
+            val chunkLimit = 2L * 1024L * 1024L // 2MB smart chunk for instant seek & 2hr videos
+
+            val fis = object : FileInputStream(pfd.fileDescriptor) {
+                override fun close() {
+                    try { super.close() } finally { try { pfd.close() } catch (_: Exception) {} }
+                }
+            }
 
             if (range != null && range.startsWith("bytes=") && fileLen > 0) {
                 val parts = range.removePrefix("bytes=").split("-")
                 val start = parts[0].toLongOrNull() ?: 0L
-                val end = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
+                val reqEnd = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
+                val end = minOf(reqEnd, start + chunkLimit - 1, fileLen - 1)
                 val len = (end - start + 1).coerceAtLeast(1)
                 try { fis.channel.position(start) } catch (_: Exception) { fis.skip(start) }
-                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, len).apply {
+                val bis = BufferedInputStream(fis, 131072)
+                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bis, len).apply {
                     addHeader("Accept-Ranges", "bytes")
                     addHeader("Content-Range", "bytes $start-$end/$fileLen")
                 }
             } else {
-                newFixedLengthResponse(Response.Status.OK, mime, fis, fileLen).apply {
+                val end = minOf(chunkLimit - 1, fileLen - 1).coerceAtLeast(0)
+                val len = (end + 1).coerceAtLeast(1)
+                val bis = BufferedInputStream(fis, 131072)
+                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bis, len).apply {
                     addHeader("Accept-Ranges", "bytes")
+                    addHeader("Content-Range", "bytes 0-$end/$fileLen")
                 }
             }
         } catch (e: Exception) {
