@@ -9,8 +9,8 @@ android {
         applicationId = "com.mobilefhotos.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 10
-        versionName = "3.4"
+        versionCode = 11
+        versionName = "3.5"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
