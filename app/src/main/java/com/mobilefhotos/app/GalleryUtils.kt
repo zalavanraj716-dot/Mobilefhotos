@@ -11,30 +11,50 @@ import androidx.core.content.ContextCompat
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
-fun checkPermission(context: Context): Boolean {
-    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
+data class MediaItem(
+    val uri: Uri,
+    val isVideo: Boolean,
+    val folder: String,
+    val dateAdded: Long
+)
+
+fun requiredPermissions(): Array<String> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
     } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
-    return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
 }
 
-fun loadGalleryPhotos(context: Context): List<Uri> {
-    val list = mutableListOf<Uri>()
-    context.contentResolver.query(
-        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-        arrayOf(MediaStore.Images.Media._ID),
-        null,
-        null,
-        "${MediaStore.Images.Media.DATE_ADDED} DESC"
-    )?.use { c ->
-        val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-        while (c.moveToNext()) {
-            list.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(idCol)))
+fun checkPermission(context: Context): Boolean {
+    return requiredPermissions().all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+fun loadAllMedia(context: Context): List<MediaItem> {
+    val list = mutableListOf<MediaItem>()
+    fun query(contentUri: Uri, isVideo: Boolean) {
+        val proj = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_ADDED
+        )
+        context.contentResolver.query(contentUri, proj, null, null, null)?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val folderCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val dateCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+            while (c.moveToNext()) {
+                val id = c.getLong(idCol)
+                val folder = c.getString(folderCol) ?: "Other"
+                val date = c.getLong(dateCol)
+                list.add(MediaItem(ContentUris.withAppendedId(contentUri, id), isVideo, folder, date))
+            }
         }
     }
-    return list
+    query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false)
+    query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+    return list.sortedByDescending { it.dateAdded }
 }
 
 fun getLocalIpAddress(): String {
@@ -43,7 +63,7 @@ fun getLocalIpAddress(): String {
             for (addr in intf.inetAddresses) {
                 if (!addr.isLoopbackAddress && addr is Inet4Address) {
                     val ip = addr.hostAddress ?: ""
-                    if (ip.startsWith("192.168.")) return ip
+                    if (ip.startsWith("192.168.") || ip.startsWith("10.")) return ip
                 }
             }
         }
