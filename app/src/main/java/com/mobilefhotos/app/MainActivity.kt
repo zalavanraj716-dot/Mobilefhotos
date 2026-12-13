@@ -137,7 +137,7 @@ fun MobilefhotosApp(
                 .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp)).padding(14.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Mobilefhotos v3.2", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Text("Mobilefhotos v3.3", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                         Text("TV IP: $ip", color = Color(0xFF64FFDA), fontSize = 13.sp)
                     }
                     Box(Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x3364FFDA))
@@ -461,8 +461,8 @@ fun VideoPlayerSynced(
                 }
                 Slider(
                     value = posMs.toFloat().coerceIn(0f, durMs.toFloat()),
-                    onValueChange = { v ->
-                        posMs = v.toInt()
+                    onValueChange = { v -> posMs = v.toInt() },
+                    onValueChangeFinished = {
                         videoViewRef?.seekTo(posMs)
                         server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
                     },

@@ -9,6 +9,7 @@ import androidx.exifinterface.media.ExifInterface
 import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
 
 class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(port) {
     @Volatile var currentUri: Uri? = null
@@ -83,12 +84,12 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return try {
             val bytes = if (hd) {
                 if (cachedUriHd == uri && cachedJpegHd != null) cachedJpegHd!! else {
-                    val enc = encodePhoto(uri, maxDimTarget = 3840, quality = 94)
+                    val enc = encodePhoto(uri, 3840, 94)
                     cachedUriHd = uri; cachedJpegHd = enc; enc
                 }
             } else {
                 if (cachedUri1080 == uri && cachedJpeg1080 != null) cachedJpeg1080!! else {
-                    val enc = encodePhoto(uri, maxDimTarget = 1920, quality = 92)
+                    val enc = encodePhoto(uri, 1920, 92)
                     cachedUri1080 = uri; cachedJpeg1080 = enc; enc
                 }
             }
@@ -132,28 +133,31 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     }
 
     private fun serveVideoWithRange(session: IHTTPSession, uri: Uri): Response {
-        val mime = context.contentResolver.getType(uri) ?: "video/mp4"
-        val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
-            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
-        val fileLen = afd.length
-        val range = session.headers["range"]
+        return try {
+            val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
+            val fileLen = pfd.statSize
+            val range = session.headers["range"]
+            val fis = FileInputStream(pfd.fileDescriptor)
 
-        return if (range != null && range.startsWith("bytes=") && fileLen > 0) {
-            val parts = range.removePrefix("bytes=").split("-")
-            val start = parts[0].toLongOrNull() ?: 0L
-            val end = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
-            val len = (end - start + 1).coerceAtLeast(1)
-            val fis = afd.createInputStream()
-            fis.skip(start)
-            newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, len).apply {
-                addHeader("Accept-Ranges", "bytes")
-                addHeader("Content-Range", "bytes $start-$end/$fileLen")
+            if (range != null && range.startsWith("bytes=") && fileLen > 0) {
+                val parts = range.removePrefix("bytes=").split("-")
+                val start = parts[0].toLongOrNull() ?: 0L
+                val end = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
+                val len = (end - start + 1).coerceAtLeast(1)
+                try { fis.channel.position(start) } catch (_: Exception) { fis.skip(start) }
+                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, len).apply {
+                    addHeader("Accept-Ranges", "bytes")
+                    addHeader("Content-Range", "bytes $start-$end/$fileLen")
+                }
+            } else {
+                newFixedLengthResponse(Response.Status.OK, mime, fis, fileLen).apply {
+                    addHeader("Accept-Ranges", "bytes")
+                }
             }
-        } else {
-            val fis = afd.createInputStream()
-            newFixedLengthResponse(Response.Status.OK, mime, fis, fileLen).apply {
-                addHeader("Accept-Ranges", "bytes")
-            }
+        } catch (e: Exception) {
+            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Video error")
         }
     }
 }
