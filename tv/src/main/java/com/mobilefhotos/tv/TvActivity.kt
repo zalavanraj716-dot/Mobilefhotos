@@ -126,17 +126,23 @@ class TvActivity : Activity() {
             val isVideo = json.optBoolean("isVideo", false)
             val mediaTs = json.optLong("mediaTs", 0L)
             val zoomTs = json.optLong("zoomTs", 0L)
-            val scale = json.optDouble("scale", 1.0).toFloat()
+            val scale = json.optDouble("scale", 1.0).toFloat().coerceIn(1f, 5f)
             val panX = json.optDouble("panX", 0.0).toFloat()
             val panY = json.optDouble("panY", 0.0).toFloat()
             val rot = json.optInt("rot", 0).toFloat()
             val playing = json.optBoolean("playing", true)
-            val muted = json.optBoolean("muted", false)
+            val volume = json.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
             val seekMs = json.optLong("seekMs", 0L)
             val seekTs = json.optLong("seekTs", 0L)
 
             if (!hasMedia) {
                 runOnUiThread {
+                    if (lastMediaTs != 0L) {
+                        lastMediaTs = 0L
+                        player?.stop()
+                        imageView.visibility = View.GONE
+                        textureView.visibility = View.GONE
+                    }
                     statusBox.visibility = View.VISIBLE
                     statusText.text = "Connected! Phone ma photo ke video open karo..."
                 }
@@ -152,9 +158,12 @@ class TvActivity : Activity() {
                         statusBox.visibility = View.GONE
                         imageView.visibility = View.GONE
                         textureView.visibility = View.VISIBLE
+                        textureView.scaleX = 1f; textureView.scaleY = 1f
+                        textureView.translationX = 0f; textureView.translationY = 0f
                         player?.setMediaItem(MediaItem.fromUri(mediaUrl))
                         player?.prepare()
-                        player?.playWhenReady = true
+                        player?.volume = volume
+                        player?.playWhenReady = playing
                     }
                 } else {
                     val bmp = URL(mediaUrl).openStream().use { BitmapFactory.decodeStream(it) }
@@ -163,6 +172,8 @@ class TvActivity : Activity() {
                         player?.stop()
                         textureView.visibility = View.GONE
                         imageView.visibility = View.VISIBLE
+                        imageView.scaleX = 1f; imageView.scaleY = 1f
+                        imageView.translationX = 0f; imageView.translationY = 0f
                         imageView.setImageBitmap(bmp)
                     }
                 }
@@ -174,20 +185,24 @@ class TvActivity : Activity() {
                     val v: View = if (currentIsVideo) textureView else imageView
                     v.scaleX = scale
                     v.scaleY = scale
-                    v.translationX = panX * root.width
-                    v.translationY = panY * root.height
+                    val maxX = (v.width * (scale - 1f)) / 2f
+                    val maxY = (v.height * (scale - 1f)) / 2f
+                    v.translationX = if (maxX > 0f) (panX * v.width).coerceIn(-maxX, maxX) else 0f
+                    v.translationY = if (maxY > 0f) (panY * v.height).coerceIn(-maxY, maxY) else 0f
                     v.rotation = rot
                 }
             }
 
             if (currentIsVideo) {
                 runOnUiThread {
-                    player?.volume = if (muted) 0f else 1f
-                    player?.playWhenReady = playing
+                    player?.volume = volume
+                    if (player?.playWhenReady != playing) {
+                        player?.playWhenReady = playing
+                    }
                     if (seekTs != lastSeekTs) {
                         lastSeekTs = seekTs
                         val cur = player?.currentPosition ?: 0L
-                        if (abs(cur - seekMs) > 1200) player?.seekTo(seekMs)
+                        if (abs(cur - seekMs) > 1000) player?.seekTo(seekMs)
                     }
                 }
             }

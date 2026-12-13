@@ -15,14 +15,18 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -48,6 +52,7 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var server: PhotoServer? = null
@@ -59,11 +64,19 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() { super.onDestroy(); server?.stop() }
 }
 
+fun formatTime(ms: Int): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0)
+    val min = totalSec / 60
+    val sec = totalSec % 60
+    return "$min:${sec.toString().padStart(2, '0')}"
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MobilefhotosApp(server: PhotoServer?) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val scope = rememberCoroutineScope()
     val imageLoader = remember {
         ImageLoader.Builder(context).components { add(VideoFrameDecoder.Factory()) }.build()
     }
@@ -89,6 +102,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
 
     BackHandler(enabled = selectedIndex != null) {
         selectedIndex = null
+        server?.clearMedia()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
@@ -99,7 +113,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                 .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp)).padding(14.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Mobilefhotos v3.0", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Text("Mobilefhotos v3.1", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                         Text("TV IP: $ip", color = Color(0xFF64FFDA), fontSize = 13.sp)
                     }
                     Box(Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0x3364FFDA))
@@ -162,11 +176,15 @@ fun MobilefhotosApp(server: PhotoServer?) {
             }
 
             Box(Modifier.fillMaxSize().background(Color.Black)) {
-                HorizontalPager(state = pager, userScrollEnabled = scale <= 1.05f, modifier = Modifier.fillMaxSize()) { p ->
+                HorizontalPager(state = pager, userScrollEnabled = scale <= 1.02f, modifier = Modifier.fillMaxSize()) { p ->
                     val item = filtered[p]
                     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
                     fun syncTv() {
+                        val maxX = (boxSize.width * (scale - 1f)) / 2f
+                        val maxY = (boxSize.height * (scale - 1f)) / 2f
+                        offX = if (maxX > 0f) offX.coerceIn(-maxX, maxX) else 0f
+                        offY = if (maxY > 0f) offY.coerceIn(-maxY, maxY) else 0f
                         val nx = if (boxSize.width > 0) offX / boxSize.width else 0f
                         val ny = if (boxSize.height > 0) offY / boxSize.height else 0f
                         server?.setTransform(scale, nx, ny, tvRot)
@@ -174,18 +192,26 @@ fun MobilefhotosApp(server: PhotoServer?) {
 
                     Box(Modifier.fillMaxSize().clipToBounds().onSizeChanged { boxSize = it }
                         .pointerInput(p) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val newScale = (scale * zoom).coerceIn(1f, 5f)
-                                if (newScale > 1.02f) {
-                                    val maxX = (boxSize.width * (newScale - 1f)) / 2f
-                                    val maxY = (boxSize.height * (newScale - 1f)) / 2f
-                                    offX = (offX + pan.x).coerceIn(-maxX, maxX)
-                                    offY = (offY + pan.y).coerceIn(-maxY, maxY)
-                                } else {
-                                    offX = 0f; offY = 0f
-                                }
-                                scale = newScale
-                                syncTv()
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pointers = event.changes.count { it.pressed }
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    if (pointers >= 2 || scale > 1.02f) {
+                                        val newScale = (scale * zoom).coerceIn(1f, 5f)
+                                        if (newScale > 1.02f) {
+                                            scale = newScale
+                                            offX += pan.x
+                                            offY += pan.y
+                                        } else {
+                                            scale = 1f; offX = 0f; offY = 0f
+                                        }
+                                        syncTv()
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         }, contentAlignment = Alignment.Center) {
 
@@ -194,6 +220,8 @@ fun MobilefhotosApp(server: PhotoServer?) {
                                 uri = item.uri, server = server, scale = scale, offX = offX, offY = offY,
                                 isActive = p == pager.currentPage, showUi = showUi,
                                 onToggleUi = { showUi = !showUi },
+                                onPrev = { if (pager.currentPage > 0) scope.launch { pager.animateScrollToPage(pager.currentPage - 1) } },
+                                onNext = { if (pager.currentPage < filtered.lastIndex) scope.launch { pager.animateScrollToPage(pager.currentPage + 1) } },
                                 onDoubleTapCenter = {
                                     if (scale > 1.1f) { scale = 1f; offX = 0f; offY = 0f } else { scale = 2.5f }
                                     syncTv()
@@ -210,13 +238,9 @@ fun MobilefhotosApp(server: PhotoServer?) {
                                                 if (scale > 1.1f) {
                                                     scale = 1f; offX = 0f; offY = 0f
                                                 } else {
-                                                    scale = 2.8f
-                                                    offX = ((boxSize.width / 2f) - tap.x) * 1.5f
-                                                    offY = ((boxSize.height / 2f) - tap.y) * 1.5f
-                                                    val maxX = (boxSize.width * (scale - 1f)) / 2f
-                                                    val maxY = (boxSize.height * (scale - 1f)) / 2f
-                                                    offX = offX.coerceIn(-maxX, maxX)
-                                                    offY = offY.coerceIn(-maxY, maxY)
+                                                    scale = 2.6f
+                                                    offX = ((boxSize.width / 2f) - tap.x) * 1.4f
+                                                    offY = ((boxSize.height / 2f) - tap.y) * 1.4f
                                                 }
                                                 syncTv()
                                             }
@@ -238,6 +262,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                         Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
                             .clickable {
                                 selectedIndex = null
+                                server?.clearMedia()
                                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             }.padding(horizontal = 16.dp, vertical = 8.dp)) {
                             Text("← Back", color = Color.White, fontWeight = FontWeight.Bold)
@@ -275,11 +300,12 @@ fun MobilefhotosApp(server: PhotoServer?) {
 @Composable
 fun VideoPlayerSynced(
     uri: Uri, server: PhotoServer?, scale: Float, offX: Float, offY: Float,
-    isActive: Boolean, showUi: Boolean, onToggleUi: () -> Unit, onDoubleTapCenter: () -> Unit
+    isActive: Boolean, showUi: Boolean, onToggleUi: () -> Unit,
+    onPrev: () -> Unit, onNext: () -> Unit, onDoubleTapCenter: () -> Unit
 ) {
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
-    var isMuted by remember { mutableStateOf(false) }
+    var tvVolume by remember { mutableStateOf(1.0f) } // 1.0 = 100% of TV remote volume
     var posMs by remember { mutableStateOf(0) }
     var durMs by remember { mutableStateOf(1) }
     var boxW by remember { mutableStateOf(1) }
@@ -290,7 +316,7 @@ fun VideoPlayerSynced(
                 if (vv.duration > 0) durMs = vv.duration
                 posMs = vv.currentPosition
             }
-            delay(350)
+            delay(300)
         }
     }
 
@@ -300,13 +326,13 @@ fun VideoPlayerSynced(
                 onTap = { onToggleUi() },
                 onDoubleTap = { tap ->
                     when {
-                        tap.x < boxW * 0.35f -> {
+                        tap.x < boxW * 0.32f -> {
                             val np = (posMs - 10000).coerceAtLeast(0)
-                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, isMuted, np.toLong())
+                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, tvVolume, np.toLong())
                         }
-                        tap.x > boxW * 0.65f -> {
+                        tap.x > boxW * 0.68f -> {
                             val np = (posMs + 10000).coerceAtMost(durMs)
-                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, isMuted, np.toLong())
+                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, tvVolume, np.toLong())
                         }
                         else -> onDoubleTapCenter()
                     }
@@ -319,6 +345,7 @@ fun VideoPlayerSynced(
                     setVideoURI(uri)
                     setOnPreparedListener { mp ->
                         mp.isLooping = true
+                        mp.setVolume(0f, 0f) // Audio plays cleanly on TV
                         durMs = mp.duration.coerceAtLeast(1)
                         start()
                     }
@@ -334,38 +361,74 @@ fun VideoPlayerSynced(
         )
 
         if (showUi) {
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(16.dp)
-                .clip(RoundedCornerShape(16.dp)).background(Color(0xBB000000)).padding(12.dp)) {
+            // Center Controls: Previous | Play/Pause | Next
+            Row(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalArrangement = Arrangement.spacedBy(36.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                    .clickable { onPrev() }, contentAlignment = Alignment.Center) {
+                    Text("⏮", color = Color.White, fontSize = 24.sp)
+                }
+                Box(Modifier.size(68.dp).clip(CircleShape).background(Color(0x77000000))
+                    .clickable {
+                        isPlaying = !isPlaying
+                        if (isPlaying) videoViewRef?.start() else videoViewRef?.pause()
+                        server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
+                    }, contentAlignment = Alignment.Center) {
+                    Text(if (isPlaying) "⏸" else "▶", color = Color.White, fontSize = 30.sp)
+                }
+                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                    .clickable { onNext() }, contentAlignment = Alignment.Center) {
+                    Text("⏭", color = Color.White, fontSize = 24.sp)
+                }
+            }
+
+            // Bottom Controls: Time + White Seekbar + Relative TV Volume (0-100%)
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                .padding(horizontal = 16.dp, vertical = 14.dp)) {
+
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                    Text(formatTime(posMs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(formatTime(durMs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
                 Slider(
                     value = posMs.toFloat().coerceIn(0f, durMs.toFloat()),
                     onValueChange = { v ->
                         posMs = v.toInt()
                         videoViewRef?.seekTo(posMs)
-                        server?.setVideoState(isPlaying, isMuted, posMs.toLong())
+                        server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
                     },
                     valueRange = 0f..durMs.toFloat(),
-                    colors = SliderDefaults.colors(thumbColor = Color(0xFF64FFDA), activeTrackColor = Color(0xFF64FFDA))
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color(0x55FFFFFF)
+                    )
                 )
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-                    Text("⏪ 10s", color = Color.White, modifier = Modifier.clickable {
-                        val np = (posMs - 10000).coerceAtLeast(0)
-                        videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, isMuted, np.toLong())
-                    }.padding(8.dp))
-                    Text(if (isPlaying) "⏸ Pause" else "▶ Play", color = Color(0xFF64FFDA), fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable {
-                            isPlaying = !isPlaying
-                            if (isPlaying) videoViewRef?.start() else videoViewRef?.pause()
-                            server?.setVideoState(isPlaying, isMuted, posMs.toLong())
-                        }.padding(8.dp))
-                    Text("10s ⏩", color = Color.White, modifier = Modifier.clickable {
-                        val np = (posMs + 10000).coerceAtMost(durMs)
-                        videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, isMuted, np.toLong())
-                    }.padding(8.dp))
-                    Text(if (isMuted) "🔇 Mute" else "🔊 Sound", color = Color.White, fontSize = 12.sp,
-                        modifier = Modifier.clickable {
-                            isMuted = !isMuted
-                            server?.setVideoState(isPlaying, isMuted)
-                        }.padding(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (tvVolume == 0f) "🔇 0%" else "🔊 ${(tvVolume * 100).toInt()}%",
+                        color = Color(0xFF64FFDA), fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(64.dp).clickable {
+                            tvVolume = if (tvVolume > 0f) 0f else 1f
+                            server?.setVideoState(isPlaying, tvVolume)
+                        })
+                    Slider(
+                        value = tvVolume,
+                        onValueChange = { v ->
+                            tvVolume = v
+                            server?.setVideoState(isPlaying, tvVolume)
+                        },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color(0xFF64FFDA),
+                            activeTrackColor = Color(0xFF64FFDA),
+                            inactiveTrackColor = Color(0x44FFFFFF)
+                        )
+                    )
                 }
             }
         }

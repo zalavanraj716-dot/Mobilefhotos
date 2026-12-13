@@ -22,7 +22,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var zoomTs: Long = 0L
 
     @Volatile var isPlaying: Boolean = true
-    @Volatile var isMuted: Boolean = false
+    @Volatile var volume: Float = 1.0f
     @Volatile var seekPosMs: Long = 0L
     @Volatile var seekTs: Long = 0L
 
@@ -38,14 +38,20 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         mediaTs = now; zoomTs = now; seekTs = now
     }
 
+    fun clearMedia() {
+        currentUri = null
+        isPlaying = false
+        mediaTs = System.currentTimeMillis()
+    }
+
     fun setTransform(scale: Float, px: Float, py: Float, rot: Int = rotationDeg) {
         zoomScale = scale; panX = px; panY = py; rotationDeg = rot
         zoomTs = System.currentTimeMillis()
     }
 
-    fun setVideoState(playing: Boolean, muted: Boolean, seekMs: Long? = null) {
+    fun setVideoState(playing: Boolean, vol: Float, seekMs: Long? = null) {
         isPlaying = playing
-        isMuted = muted
+        volume = vol.coerceIn(0f, 1f)
         if (seekMs != null) {
             seekPosMs = seekMs
             seekTs = System.currentTimeMillis()
@@ -56,7 +62,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return when (session.uri) {
             "/status" -> newFixedLengthResponse(
                 Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"muted":$isMuted,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
+                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
             )
             "/media" -> {
                 val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
@@ -68,13 +74,9 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
 
     private fun serveFastPhoto(uri: Uri): Response {
         return try {
-            val bytes = if (cachedUri == uri && cachedJpeg != null) {
-                cachedJpeg!!
-            } else {
+            val bytes = if (cachedUri == uri && cachedJpeg != null) cachedJpeg!! else {
                 val encoded = encodeFast1080p(uri)
-                cachedUri = uri
-                cachedJpeg = encoded
-                encoded
+                cachedUri = uri; cachedJpeg = encoded; encoded
             }
             newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
         } catch (e: Exception) {
@@ -106,8 +108,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         if (deg != 0f) {
             val m = Matrix().apply { postRotate(deg) }
             val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            bmp.recycle()
-            bmp = rotated
+            bmp.recycle(); bmp = rotated
         }
 
         val out = ByteArrayOutputStream()
