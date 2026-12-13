@@ -3,6 +3,7 @@ package com.mobilefhotos.app
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -12,13 +13,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -60,11 +64,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MobilefhotosApp(server: PhotoServer?) {
     val context = LocalContext.current
     var photos by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var selectedPhoto by remember { mutableStateOf<Uri?>(null) }
+    var selectedIndex by remember { mutableStateOf<Int?>(null) }
     var hasPermission by remember { mutableStateOf(checkPermission(context)) }
     val ipAddress = remember { getLocalIpAddress() }
 
@@ -110,25 +115,42 @@ fun MobilefhotosApp(server: PhotoServer?) {
                     .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(20.dp))
                     .padding(16.dp)
             ) {
-                Column {
-                    Text(
-                        text = "Mobilefhotos",
-                        color = Color.White,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "TV Server IP: http://$ipAddress:8080",
-                        color = Color(0xFF64FFDA),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = if (selectedPhoto != null) "TV par photo mokalyo che" else "Photo par tap karo TV par jova mate",
-                        color = Color(0xFFB0BEC5),
-                        fontSize = 12.sp
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Mobilefhotos v1.1",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "TV IP: http://$ipAddress:8080",
+                            color = Color(0xFF64FFDA),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x3364FFDA))
+                            .border(1.dp, Color(0x8864FFDA), RoundedCornerShape(12.dp))
+                            .clickable {
+                                val intent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse("https://github.com/zalavanraj716-dot/Mobilefhotos/releases")
+                                )
+                                context.startActivity(intent)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text("Update", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 
@@ -141,19 +163,13 @@ fun MobilefhotosApp(server: PhotoServer?) {
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(photos) { uri ->
-                        val isSelected = uri == selectedPhoto
+                    itemsIndexed(photos) { index, uri ->
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .clip(RoundedCornerShape(12.dp))
-                                .border(
-                                    width = if (isSelected) 3.dp else 0.dp,
-                                    color = if (isSelected) Color(0xFF64FFDA) else Color.Transparent,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
                                 .clickable {
-                                    selectedPhoto = uri
+                                    selectedIndex = index
                                     server?.currentPhotoUri = uri
                                     server?.photoTimestamp = System.currentTimeMillis()
                                 }
@@ -174,21 +190,53 @@ fun MobilefhotosApp(server: PhotoServer?) {
             }
         }
 
-        // Fullscreen Preview Overlay when tapped
-        selectedPhoto?.let { uri ->
+        // Fullscreen Swipeable Preview (Auto-Syncs to TV on Swipe)
+        selectedIndex?.let { startIndex ->
+            val pagerState = rememberPagerState(initialPage = startIndex) { photos.size }
+
+            LaunchedEffect(pagerState.currentPage) {
+                if (photos.isNotEmpty()) {
+                    server?.currentPhotoUri = photos[pagerState.currentPage]
+                    server?.photoTimestamp = System.currentTimeMillis()
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xEE000000))
-                    .clickable { selectedPhoto = null },
-                contentAlignment = Alignment.Center
+                    .background(Color(0xF5000000))
             ) {
-                AsyncImage(
-                    model = uri,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(16.dp)
-                )
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AsyncImage(
+                            model = photos[page],
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().padding(12.dp)
+                        )
+                    }
+                }
+
+                // Close Button
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(20.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x55FFFFFF))
+                        .clickable { selectedIndex = null }
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text("Bandh", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+
+                // Bottom Status Pill
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -198,7 +246,7 @@ fun MobilefhotosApp(server: PhotoServer?) {
                         .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(50))
                         .padding(horizontal = 20.dp, vertical = 10.dp)
                 ) {
-                    Text("TV par Live • Bandh karva tap karo", color = Color.White, fontSize = 13.sp)
+                    Text("TV par Live • Swipe karo photo badalva", color = Color.White, fontSize = 13.sp)
                 }
             }
         }
