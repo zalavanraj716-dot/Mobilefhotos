@@ -5,65 +5,71 @@ import android.net.Uri
 import fi.iki.elonen.NanoHTTPD
 
 class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(port) {
-    @Volatile
-    var currentPhotoUri: Uri? = null
-    @Volatile
-    var photoTimestamp: Long = 0L
+    @Volatile var currentPhotoUri: Uri? = null
+    @Volatile var photoTimestamp: Long = 0L
+    @Volatile var zoomScale: Float = 1f
+    @Volatile var zoomX: Float = 0.5f
+    @Volatile var zoomY: Float = 0.5f
+    @Volatile var zoomTimestamp: Long = 0L
+
+    fun setPhoto(uri: Uri) {
+        currentPhotoUri = uri
+        zoomScale = 1f
+        zoomX = 0.5f
+        zoomY = 0.5f
+        val now = System.currentTimeMillis()
+        photoTimestamp = now
+        zoomTimestamp = now
+    }
+
+    fun setZoom(scale: Float, x: Float, y: Float) {
+        zoomScale = scale
+        zoomX = x
+        zoomY = y
+        zoomTimestamp = System.currentTimeMillis()
+    }
 
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
-            "/" -> {
-                val html = """
-                    <!DOCTYPE html>
-                    <html>
-                    <head>
-                        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                        <title>Mobilefhotos TV</title>
-                        <style>
-                            body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: sans-serif; color: #fff; }
-                            img { max-width: 100vw; max-height: 100vh; object-fit: contain; display: none; }
-                            #msg { font-size: 24px; color: #64FFDA; }
-                        </style>
-                    </head>
-                    <body>
-                        <div id="msg">Phone ma koi photo open karo...</div>
-                        <img id="photo" />
-                        <script>
-                            let lastTs = 0;
-                            setInterval(async () => {
-                                try {
-                                    const res = await fetch('/status');
-                                    const data = await res.json();
-                                    if (data.hasPhoto && data.timestamp !== lastTs) {
-                                        lastTs = data.timestamp;
-                                        const img = document.getElementById('photo');
-                                        img.src = '/current.jpg?t=' + lastTs;
-                                        img.style.display = 'block';
-                                        document.getElementById('msg').style.display = 'none';
-                                    }
-                                } catch (e) {}
-                            }, 500);
-                        </script>
-                    </body>
-                    </html>
-                """.trimIndent()
-                newFixedLengthResponse(Response.Status.OK, "text/html", html)
-            }
-            "/status" -> {
-                val json = """{"timestamp":$photoTimestamp,"hasPhoto":${currentPhotoUri != null}}"""
-                newFixedLengthResponse(Response.Status.OK, "application/json", json)
-            }
+            "/" -> newFixedLengthResponse(Response.Status.OK, "text/html", """
+                <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>
+                    body{margin:0;background:#000;display:flex;justify-content:center;align-items:center;height:100vh;width:100vw;overflow:hidden;color:#64FFDA;font-family:sans-serif}
+                    img{width:100vw;height:100vh;object-fit:contain;display:none;transition:transform 0.25s ease-out}
+                </style>
+                </head><body><div id="m">Phone ma photo open karo...</div><img id="p"/>
+                <script>
+                    let t=0, zt=0;
+                    setInterval(async()=>{
+                        try{
+                            let r=await(await fetch('/status')).json();
+                            let i=document.getElementById('p');
+                            if(r.hasPhoto && r.timestamp!==t){
+                                t=r.timestamp;
+                                i.src='/current.jpg?t='+t;
+                                i.style.display='block';
+                                document.getElementById('m').style.display='none';
+                            }
+                            if(r.zoomTs!==zt){
+                                zt=r.zoomTs;
+                                i.style.transformOrigin=(r.x*100)+'% '+(r.y*100)+'%';
+                                i.style.transform='scale('+r.scale+')';
+                            }
+                        }catch(e){}
+                    },250);
+                </script></body></html>
+            """.trimIndent())
+            "/status" -> newFixedLengthResponse(
+                Response.Status.OK,
+                "application/json",
+                """{"timestamp":$photoTimestamp,"hasPhoto":${currentPhotoUri != null},"zoomTs":$zoomTimestamp,"scale":$zoomScale,"x":$zoomX,"y":$zoomY}"""
+            )
             "/current.jpg" -> {
                 val uri = currentPhotoUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No photo")
-                try {
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                        ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Stream error")
-                    newChunkedResponse(Response.Status.OK, "image/jpeg", inputStream)
-                } catch (e: Exception) {
-                    newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message)
-                }
+                val stream = context.contentResolver.openInputStream(uri) ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Error")
+                newChunkedResponse(Response.Status.OK, "image/jpeg", stream)
             }
-            else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Mobilefhotos Server Active")
+            else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Active")
         }
     }
 }

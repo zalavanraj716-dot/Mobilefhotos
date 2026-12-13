@@ -18,7 +18,18 @@ jobs:
         with:
           gradle-version: '8.4'
       - run: gradle :app:assembleDebug :tv:assembleDebug
-      - uses: softprops/action-gh-release@v2
+      - name: Upload Phone APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mobilefhotos-Phone-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload TV APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mobilefhotos-TV-APK
+          path: tv/build/outputs/apk/debug/tv-debug.apk
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Mobilefhotos Phone & TV APKs
