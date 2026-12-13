@@ -12,6 +12,7 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -39,8 +40,10 @@ class TvActivity : Activity() {
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
+            settings.domStorageEnabled = false
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mediaPlaybackRequiresUserGesture = false
+            clearCache(true)
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (isConnected) statusBox.visibility = View.GONE
@@ -99,7 +102,18 @@ class TvActivity : Activity() {
     private fun connectTo(ip: String) {
         isConnected = true
         statusText.text = "Connecting to http://$ip:8080 ..."
+        webView.clearCache(true)
         webView.loadUrl("http://$ip:8080/")
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        webView.clearCache(true)
+        webView.clearHistory()
+        webView.clearFormData()
+        cacheDir.deleteRecursively()
+        webView.destroy()
+        super.onDestroy()
     }
 
     private fun getGatewayIp(): String {
