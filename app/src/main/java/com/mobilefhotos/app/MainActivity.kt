@@ -732,109 +732,76 @@ fun VideoPlayerSynced(
     onPrev: () -> Unit, onNext: () -> Unit, onDoubleTapCenter: () -> Unit
 ) {
     val context = LocalContext.current
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
     var posMs by remember { mutableStateOf(0L) }
     var durMs by remember { mutableStateOf(1L) }
     var isDragging by remember { mutableStateOf(false) }
     var dragPosMs by remember { mutableStateOf(0L) }
-    var previewBmp by remember { mutableStateOf<Bitmap?>(null) }
     var boxW by remember { mutableStateOf(1) }
 
     val isTvMode = controlMode == "TV"
 
-    val retriever = remember(uri) {
-        MediaMetadataRetriever().apply { try { setDataSource(context, uri) } catch (_: Exception) {} }
-    }
-    DisposableEffect(uri) {
-        onDispose { try { retriever.release() } catch (_: Exception) {} }
-    }
-
-    LaunchedEffect(isDragging, dragPosMs / 350L) {
-        if (isDragging) {
-            val frame = withContext(Dispatchers.IO) {
-                try { retriever.getFrameAtTime(dragPosMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) } catch (_: Exception) { null }
-            }
-            if (frame != null) previewBmp = frame
-        }
+    LaunchedEffect(tvPosMs, tvDurMs, tvPlaying, isDragging) {
+        if (tvDurMs > 0L) durMs = tvDurMs
+        if (!isDragging && tvPosMs >= 0L) posMs = tvPosMs
+        isPlaying = tvPlaying
     }
 
-    // Sync local VideoView cleanly when switching between TV and Phone mode
-    LaunchedEffect(isTvMode, isActive) {
-        val vv = videoViewRef
-        if (!isActive || isTvMode) {
-            vv?.pause()
-        } else {
-            if (tvPosMs > 0L) vv?.seekTo(tvPosMs.toInt())
-            isPlaying = tvPlaying
-            if (isPlaying) vv?.start() else vv?.pause()
-        }
+    val effectivePos = if (isDragging && !isTvMode) dragPosMs else posMs
+    val effectiveDur = durMs.coerceAtLeast(1L)
+    val thumbReq = remember(uri) {
+        ImageRequest.Builder(context)
+            .data(uri)
+            .decoderFactory(VideoFrameDecoder.Factory())
+            .size(720)
+            .crossfade(false)
+            .build()
     }
 
-    LaunchedEffect(isActive, isTvMode) {
-        while (isActive) {
-            if (!isTvMode) {
-                videoViewRef?.let { vv ->
-                    if (vv.duration > 0) durMs = vv.duration.toLong()
-                    if (!isDragging) posMs = vv.currentPosition.toLong()
-                }
-            }
-            delay(250)
-        }
-    }
-
-    val effectivePos = if (isTvMode) tvPosMs else (if (isDragging) dragPosMs else posMs)
-    val effectiveDur = (if (isTvMode && tvDurMs > 0L) tvDurMs else durMs).coerceAtLeast(1L)
-    val effectivePlaying = if (isTvMode) tvPlaying else isPlaying
-
-    Box(Modifier.fillMaxSize().onSizeChanged { boxW = it.width.coerceAtLeast(1) }
-        .pointerInput(uri, isTvMode) {
-            detectTapGestures(
-                onTap = { onToggleUi() },
-                onDoubleTap = { tap ->
-                    if (isTvMode) {
-                        onDoubleTapCenter()
-                    } else {
-                        when {
-                            tap.x < boxW * 0.32f -> {
-                                val np = (posMs - 10000L).coerceAtLeast(0L)
-                                posMs = np
-                                videoViewRef?.seekTo(np.toInt()); server?.setVideoState(isPlaying, tvVolume, np)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onSizeChanged { boxW = it.width.coerceAtLeast(1) }
+            .pointerInput(uri, isTvMode) {
+                detectTapGestures(
+                    onTap = { onToggleUi() },
+                    onDoubleTap = { tap ->
+                        if (isTvMode) {
+                            onDoubleTapCenter()
+                        } else {
+                            when {
+                                tap.x < boxW * 0.32f -> {
+                                    val np = (posMs - 10000L).coerceAtLeast(0L)
+                                    posMs = np
+                                    server?.setVideoState(isPlaying, tvVolume, np)
+                                }
+                                tap.x > boxW * 0.68f -> {
+                                    val np = (posMs + 10000L).coerceAtMost(effectiveDur)
+                                    posMs = np
+                                    server?.setVideoState(isPlaying, tvVolume, np)
+                                }
+                                else -> onDoubleTapCenter()
                             }
-                            tap.x > boxW * 0.68f -> {
-                                val np = (posMs + 10000L).coerceAtMost(effectiveDur)
-                                posMs = np
-                                videoViewRef?.seekTo(np.toInt()); server?.setVideoState(isPlaying, tvVolume, np)
-                            }
-                            else -> onDoubleTapCenter()
                         }
                     }
-                }
-            )
-        }) {
-        AndroidView(
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    setVideoURI(uri)
-                    setOnPreparedListener { mp ->
-                        mp.isLooping = true
-                        mp.setVolume(0f, 0f)
-                        if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                            onVideoRatio(mp.videoWidth.toFloat() / mp.videoHeight.toFloat())
-                        }
-                        durMs = mp.duration.toLong().coerceAtLeast(1L)
-                        if (tvPosMs > 0L) seekTo(tvPosMs.toInt())
-                        if (!isTvMode) start()
-                    }
-                    videoViewRef = this
-                }
+                )
             },
-            modifier = Modifier.fillMaxSize().graphicsLayer {
-                scaleX = if (isActive) scale else 1f
-                scaleY = if (isActive) scale else 1f
-                translationX = if (isActive) offX else 0f
-                translationY = if (isActive) offY else 0f
-            }
+        contentAlignment = Alignment.Center
+    ) {
+        // Lightweight thumbnail instead of decoding 2GB video on phone
+        AsyncImage(
+            model = thumbReq,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = 0.55f
+                    scaleX = if (isActive) scale else 1f
+                    scaleY = if (isActive) scale else 1f
+                    translationX = if (isActive) offX else 0f
+                    translationY = if (isActive) offY else 0f
+                }
         )
 
         if (showUi) {
@@ -844,19 +811,19 @@ fun VideoPlayerSynced(
                     horizontalArrangement = Arrangement.spacedBy(36.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x88000000))
                         .clickable { onPrev() }, contentAlignment = Alignment.Center) {
                         Text("⏮", color = Color.White, fontSize = 24.sp)
                     }
-                    Box(Modifier.size(68.dp).clip(CircleShape).background(Color(0x77000000))
+                    Box(Modifier.size(72.dp).clip(CircleShape).background(Color(0xAA000000))
+                        .border(1.5.dp, Color(0xFF0A84FF), CircleShape)
                         .clickable {
                             isPlaying = !isPlaying
-                            if (isPlaying) videoViewRef?.start() else videoViewRef?.pause()
                             server?.setVideoState(isPlaying, tvVolume, posMs)
                         }, contentAlignment = Alignment.Center) {
-                        Text(if (isPlaying) "⏸" else "▶", color = Color.White, fontSize = 30.sp)
+                        Text(if (isPlaying) "⏸" else "▶", color = Color.White, fontSize = 32.sp)
                     }
-                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x88000000))
                         .clickable { onNext() }, contentAlignment = Alignment.Center) {
                         Text("⏭", color = Color.White, fontSize = 24.sp)
                     }
@@ -864,43 +831,31 @@ fun VideoPlayerSynced(
             }
 
             Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDD000000))))
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                if (isTvMode) {
-                    Box(
-                        Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp)
-                            .clip(RoundedCornerShape(50)).background(Color(0xAA1C1C1E))
-                            .border(1.dp, Color(0xFF34C759), RoundedCornerShape(50))
-                            .padding(horizontal = 14.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            if (effectivePlaying) "📺 TV Remote Control ON • Playing" else "📺 TV Remote Control ON • Paused",
-                            color = Color(0xFF34C759), fontSize = 12.sp, fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                if (isDragging && !isTvMode) {
-                    Box(
-                        Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(14.dp)).background(Color(0xE6111111))
-                            .border(1.5.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
-                            .padding(6.dp)
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            previewBmp?.let { bmp ->
-                                Image(
-                                    bitmap = bmp.asImageBitmap(), contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.width(150.dp).height(92.dp).clip(RoundedCornerShape(10.dp))
-                                )
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text("${formatTime(dragPosMs)} / ${formatTime(effectiveDur)}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                Box(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xBB1C1C1E))
+                        .border(1.dp, if (isTvMode) Color(0xFF34C759) else Color(0xFF0A84FF), RoundedCornerShape(50))
+                        .padding(horizontal = 14.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        if (isTvMode) {
+                            if (isPlaying) "📺 TV Remote ON • Playing" else "📺 TV Remote ON • Paused"
+                        } else {
+                            if (isPlaying) "📱 Cast Mode • TV par chalu che" else "📱 Cast Mode • TV par pause che"
+                        },
+                        color = if (isTvMode) Color(0xFF34C759) else Color(0xFF64B5F6),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
@@ -918,7 +873,6 @@ fun VideoPlayerSynced(
                         posMs = dragPosMs
                         isDragging = false
                         onScrubbingChange(false)
-                        videoViewRef?.seekTo(posMs.toInt())
                         server?.setVideoState(isPlaying, tvVolume, posMs)
                     },
                     valueRange = 0f..effectiveDur.toFloat(),

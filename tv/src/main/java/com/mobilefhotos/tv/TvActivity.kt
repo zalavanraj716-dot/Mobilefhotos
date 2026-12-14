@@ -44,6 +44,7 @@ class TvActivity : Activity() {
     private var player: ExoPlayer? = null
     private val pollExecutor = Executors.newSingleThreadScheduledExecutor()
     private val imgExecutor = Executors.newSingleThreadExecutor()
+    private val controlExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var currentIp = "192.168.43.1"
@@ -131,7 +132,7 @@ class TvActivity : Activity() {
 
         // Low-buffer LoadControl so 2.4 GHz Hotspot never gets saturated
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2000, 6000, 1000, 1500)
+            .setBufferDurationsMs(4000, 12000, 1500, 2500)
             .build()
 
         player = ExoPlayer.Builder(this)
@@ -236,7 +237,7 @@ class TvActivity : Activity() {
     }
 
     private fun sendRemoteCmd(cmd: String) {
-        imgExecutor.execute {
+        controlExecutor.execute {
             val ok = udpRequest("REMOTE:$cmd", 500)
             if (ok == null) {
                 try {
@@ -251,7 +252,7 @@ class TvActivity : Activity() {
     }
 
     private fun pushTvSync(pos: Long, dur: Long, playing: Boolean) {
-        imgExecutor.execute {
+        controlExecutor.execute {
             val pl = if (playing) "1" else "0"
             udpRequest("SYNC:$pos:$dur:$pl", 350)
         }
@@ -540,6 +541,7 @@ class TvActivity : Activity() {
         uiHandler.removeCallbacksAndMessages(null)
         pollExecutor.shutdownNow()
         imgExecutor.shutdownNow()
+        controlExecutor.shutdownNow()
         player?.release()
         cacheDir.deleteRecursively()
         super.onDestroy()
