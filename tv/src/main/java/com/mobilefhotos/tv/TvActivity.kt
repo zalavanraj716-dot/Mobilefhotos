@@ -190,8 +190,8 @@ class TvActivity : Activity() {
     private fun sendRemoteCmd(cmd: String) {
         imgExecutor.execute {
             try {
-                val conn = (URL("http://$currentIp:8080/remote?cmd=$cmd").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 500; readTimeout = 500
+                val conn = (URL("http://$currentIp:8081/remote?cmd=$cmd").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 1000; readTimeout = 1000
                 }
                 conn.inputStream.use { it.readBytes() }
                 conn.disconnect()
@@ -315,8 +315,8 @@ class TvActivity : Activity() {
 
     private fun pollPhone() {
         try {
-            val conn = (URL("http://$currentIp:8080/status").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 600; readTimeout = 600
+            val conn = (URL("http://$currentIp:8081/status").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1500; readTimeout = 1500
             }
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()

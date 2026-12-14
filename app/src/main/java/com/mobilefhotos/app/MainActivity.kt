@@ -78,6 +78,7 @@ enum class MediaFilter(val label: String) {
 
 class MainActivity : ComponentActivity() {
     private var server: PhotoServer? = null
+    private var controlServer: ControlServer? = null
     private val tvVolumeState = mutableStateOf(1.0f)
     private val volumeHudTs = mutableStateOf(0L)
     private val isVideoOpen = mutableStateOf(false)
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         server = PhotoServer(applicationContext, 8080).apply { try { start() } catch (_: Exception) {} }
+        controlServer = server?.let { ControlServer(it, 8081).apply { try { start() } catch (_: Exception) {} } }
         setContent { MobilefhotosApp(server, tvVolumeState, volumeHudTs, isVideoOpen) }
     }
 
@@ -100,7 +102,7 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    override fun onDestroy() { super.onDestroy(); server?.stop() }
+    override fun onDestroy() { super.onDestroy(); controlServer?.stop(); server?.stop() }
 }
 
 fun formatTime(ms: Int): String {

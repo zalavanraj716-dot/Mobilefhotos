@@ -188,3 +188,13 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         }
     }
 }
+
+
+class ControlServer(private val main: PhotoServer, port: Int = 8081) : NanoHTTPD(port) {
+    override fun serve(session: IHTTPSession): Response {
+        return when (session.uri) {
+            "/status", "/remote" -> main.serve(session)
+            else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Control Active")
+        }
+    }
+}
