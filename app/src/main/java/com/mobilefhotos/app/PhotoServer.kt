@@ -5,6 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.system.Os
+import android.system.OsConstants
 import androidx.exifinterface.media.ExifInterface
 import fi.iki.elonen.NanoHTTPD
 import java.io.BufferedInputStream
@@ -28,8 +32,17 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var seekPosMs: Long = 0L
     @Volatile var stateTs: Long = 0L
     @Volatile var seekTs: Long = 0L
+
+    // "PHONE" = Phone controls TV | "TV" = TV Remote controls everything
+    @Volatile var controlMode: String = "PHONE"
     @Volatile var remoteCmd: String = ""
     @Volatile var remoteCmdTs: Long = 0L
+
+    // Live feedback reported by TV
+    @Volatile var tvPosMs: Long = 0L
+    @Volatile var tvDurMs: Long = 0L
+    @Volatile var tvPlaying: Boolean = false
+    @Volatile var tvLastSeenMs: Long = 0L
 
     @Volatile private var cachedUri1080: Uri? = null
     @Volatile private var cachedJpeg1080: ByteArray? = null
@@ -41,6 +54,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         isVideo = item.isVideo
         zoomScale = 1f; panX = 0f; panY = 0f; rotationDeg = 0
         isPlaying = true; seekPosMs = 0L
+        tvPosMs = 0L; tvDurMs = 0L; tvPlaying = item.isVideo
         val now = System.currentTimeMillis()
         mediaTs = now; zoomTs = now; stateTs = now; seekTs = now
     }
@@ -48,6 +62,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     fun clearMedia() {
         currentUri = null
         isPlaying = false
+        tvPlaying = false
         val now = System.currentTimeMillis()
         mediaTs = now; stateTs = now
     }
@@ -72,7 +87,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return when (session.uri) {
             "/status" -> newFixedLengthResponse(
                 Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"remoteCmd":"$remoteCmd","remoteCmdTs":$remoteCmdTs}"""
+                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"controlMode":"$controlMode"}"""
             )
             "/remote" -> {
                 val cmd = session.parameters["cmd"]?.firstOrNull() ?: ""
@@ -80,12 +95,23 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                     remoteCmd = cmd
                     remoteCmdTs = System.currentTimeMillis()
                 } else if (cmd == "play") {
-                    isPlaying = true
-                    stateTs = System.currentTimeMillis()
+                    isPlaying = true; tvPlaying = true; stateTs = System.currentTimeMillis()
                 } else if (cmd == "pause") {
-                    isPlaying = false
-                    stateTs = System.currentTimeMillis()
+                    isPlaying = false; tvPlaying = false; stateTs = System.currentTimeMillis()
                 }
+                newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
+            }
+            "/tv_sync" -> {
+                val pos = session.parameters["pos"]?.firstOrNull()?.toLongOrNull()
+                val dur = session.parameters["dur"]?.firstOrNull()?.toLongOrNull()
+                val pl = session.parameters["playing"]?.firstOrNull()
+                if (pos != null) tvPosMs = pos.coerceAtLeast(0L)
+                if (dur != null && dur > 0L) tvDurMs = dur
+                if (pl != null) {
+                    tvPlaying = (pl == "1" || pl == "true")
+                    if (controlMode == "TV") isPlaying = tvPlaying
+                }
+                tvLastSeenMs = System.currentTimeMillis()
                 newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
             }
             "/media" -> {
@@ -149,13 +175,29 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return out.toByteArray()
     }
 
+    private fun getFileLength(uri: Uri, pfd: ParcelFileDescriptor): Long {
+        if (pfd.statSize > 0) return pfd.statSize
+        try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val sz = c.getLong(0)
+                    if (sz > 0) return sz
+                }
+            }
+        } catch (_: Exception) {}
+        return try {
+            FileInputStream(pfd.fileDescriptor).channel.size()
+        } catch (_: Exception) { -1L }
+    }
+
     private fun serveVideoWithRange(session: IHTTPSession, uri: Uri): Response {
         return try {
             val mime = context.contentResolver.getType(uri) ?: "video/mp4"
             val pfd = context.contentResolver.openFileDescriptor(uri, "r")
                 ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
-            val fileLen = pfd.statSize
+            val fileLen = getFileLength(uri, pfd)
             val range = session.headers["range"]
+
             val fis = object : FileInputStream(pfd.fileDescriptor) {
                 override fun close() {
                     try { super.close() } finally { try { pfd.close() } catch (_: Exception) {} }
@@ -171,7 +213,16 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                     fileLen - 1
                 }
                 val len = (end - start + 1).coerceAtLeast(1)
-                try { fis.channel.position(start) } catch (_: Exception) { fis.skip(start) }
+                try {
+                    Os.lseek(pfd.fileDescriptor, start, OsConstants.SEEK_SET)
+                } catch (_: Exception) {
+                    var rem = start
+                    while (rem > 0) {
+                        val skipped = fis.skip(rem)
+                        if (skipped <= 0) break
+                        rem -= skipped
+                    }
+                }
                 val bis = BufferedInputStream(fis, 131072)
                 newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bis, len).apply {
                     addHeader("Accept-Ranges", "bytes")
@@ -189,11 +240,10 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     }
 }
 
-
 class ControlServer(private val main: PhotoServer, port: Int = 8081) : NanoHTTPD(port) {
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
-            "/status", "/remote" -> main.serve(session)
+            "/status", "/remote", "/tv_sync" -> main.serve(session)
             else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Control Active")
         }
     }

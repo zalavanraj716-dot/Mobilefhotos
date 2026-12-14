@@ -1,10 +1,12 @@
 package com.mobilefhotos.app
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.widget.VideoView
@@ -30,6 +32,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -64,29 +67,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class SortMode(val label: String) {
-    NEWEST("Newest"),
-    OLDEST("Oldest"),
-    LARGEST("Largest"),
-    SMALLEST("Smallest")
+    NEWEST("Newest"), OLDEST("Oldest"), LARGEST("Largest"), SMALLEST("Smallest")
 }
 
 enum class MediaFilter(val label: String) {
-    ALL("All"),
-    VIDEOS("Videos"),
-    PHOTOS("Photos")
+    ALL("All"), VIDEOS("Videos"), PHOTOS("Photos")
 }
 
 class MainActivity : ComponentActivity() {
     private var server: PhotoServer? = null
-    private var controlServer: ControlServer? = null
     private val tvVolumeState = mutableStateOf(1.0f)
     private val volumeHudTs = mutableStateOf(0L)
     private val isVideoOpen = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        server = PhotoServer(applicationContext, 8080).apply { try { start() } catch (_: Exception) {} }
-        controlServer = server?.let { ControlServer(it, 8081).apply { try { start() } catch (_: Exception) {} } }
+        val svcIntent = Intent(this, CastServerService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
+            else startService(svcIntent)
+        } catch (_: Exception) {}
+        server = CastServerService.getOrCreateServer(applicationContext)
         setContent { MobilefhotosApp(server, tvVolumeState, volumeHudTs, isVideoOpen) }
     }
 
@@ -101,13 +102,47 @@ class MainActivity : ComponentActivity() {
         }
         return super.onKeyDown(keyCode, event)
     }
-
-    override fun onDestroy() { super.onDestroy(); controlServer?.stop(); server?.stop() }
 }
 
-fun formatTime(ms: Int): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    return "${totalSec / 60}:${(totalSec % 60).toString().padStart(2, '0')}"
+fun formatTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}"
+    else "$m:${s.toString().padStart(2, '0')}"
+}
+
+@Composable
+fun ControlModeToggle(controlMode: String, onToggle: (String) -> Unit) {
+    val isTv = controlMode == "TV"
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0x33888888))
+            .border(1.dp, if (isTv) Color(0xFF34C759) else Color(0xFF0A84FF), RoundedCornerShape(50))
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(if (!isTv) Color(0xFF0A84FF) else Color.Transparent)
+                .clickable { onToggle("PHONE") }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) {
+            Text("📱", fontSize = 13.sp)
+        }
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(if (isTv) Color(0xFF34C759) else Color.Transparent)
+                .clickable { onToggle("TV") }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) {
+            Text("📺", fontSize = 13.sp)
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -151,7 +186,27 @@ fun MobilefhotosApp(
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
     var hasPerm by remember { mutableStateOf(checkPermission(context)) }
     var gridColumns by remember { mutableStateOf(3) }
-    val ip = remember { getLocalIpAddress() }
+    var controlMode by remember { mutableStateOf(server?.controlMode ?: "PHONE") }
+
+    // Live TV playback status for Home screen & Viewer
+    var tvPosMs by remember { mutableStateOf(server?.tvPosMs ?: 0L) }
+    var tvDurMs by remember { mutableStateOf(server?.tvDurMs ?: 0L) }
+    var tvPlaying by remember { mutableStateOf(server?.tvPlaying ?: false) }
+    var activeCastUri by remember { mutableStateOf(server?.currentUri) }
+    var activeCastIsVideo by remember { mutableStateOf(server?.isVideo ?: false) }
+
+    LaunchedEffect(server) {
+        while (true) {
+            server?.let { s ->
+                tvPosMs = s.tvPosMs
+                tvDurMs = s.tvDurMs
+                tvPlaying = s.tvPlaying
+                activeCastUri = s.currentUri
+                activeCastIsVideo = s.isVideo
+            }
+            delay(400)
+        }
+    }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         hasPerm = res.values.all { it }
@@ -197,7 +252,7 @@ fun MobilefhotosApp(
             selectedIndex != null -> {
                 selectedIndex = null
                 isVideoOpen.value = false
-                server?.clearMedia()
+                if (controlMode == "PHONE") server?.clearMedia()
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
             showMenuSheet -> showMenuSheet = false
@@ -207,7 +262,7 @@ fun MobilefhotosApp(
 
     Box(Modifier.fillMaxSize().background(bgColor)) {
         Column(Modifier.fillMaxSize()) {
-            // Top Bar
+            // Top Bar with Phone / TV Control Toggle
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                 Arrangement.SpaceBetween, Alignment.CenterVertically
@@ -215,8 +270,7 @@ fun MobilefhotosApp(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (openedAlbum != null) {
                         Text(
-                            "← ",
-                            color = textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                            "← ", color = textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold,
                             modifier = Modifier.clickable { openedAlbum = null }.padding(end = 6.dp)
                         )
                     }
@@ -237,13 +291,48 @@ fun MobilefhotosApp(
                         Text(sub, color = textSecondary, fontSize = 12.sp)
                     }
                 }
-                Box(
-                    Modifier.clip(RoundedCornerShape(50))
-                        .background(accentColor.copy(alpha = 0.16f))
-                        .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(50))
-                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ControlModeToggle(controlMode) { mode ->
+                    controlMode = mode
+                    server?.controlMode = mode
+                }
+            }
+
+            // Live "Now Playing on TV" Banner (shows exact TV video progress when phone is reopened)
+            if (activeCastUri != null && activeCastIsVideo && selectedIndex == null) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(cardBg)
+                        .border(1.dp, Color(0xFF34C759).copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .clickable {
+                            val idx = displayedMedia.indexOfFirst { it.uri == activeCastUri }
+                            if (idx >= 0) {
+                                selectedIndex = idx
+                                isVideoOpen.value = true
+                            }
+                        }
+                        .padding(12.dp)
                 ) {
-                    Text("TV • $ip", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text(
+                            if (tvPlaying) "📺 TV par chalu che" else "📺 TV par pause che",
+                            color = Color(0xFF34C759), fontSize = 13.sp, fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "${formatTime(tvPosMs)} / ${formatTime(tvDurMs)}",
+                            color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    val prog = if (tvDurMs > 0L) (tvPosMs.toFloat() / tvDurMs.toFloat()).coerceIn(0f, 1f) else 0f
+                    LinearProgressIndicator(
+                        progress = prog,
+                        color = Color(0xFF34C759),
+                        trackColor = cardBorder,
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50))
+                    )
                 }
             }
 
@@ -252,7 +341,6 @@ fun MobilefhotosApp(
                     Text("Gallery permission aapo", color = textPrimary)
                 }
             } else if (currentTab == "Albums" && openedAlbum == null) {
-                // Samsung-style 3-column Albums Grid
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 96.dp),
@@ -267,8 +355,7 @@ fun MobilefhotosApp(
                         }
                         Box(
                             Modifier.aspectRatio(0.88f).clip(RoundedCornerShape(16.dp))
-                                .background(cardBg)
-                                .clickable { openedAlbum = name }
+                                .background(cardBg).clickable { openedAlbum = name }
                         ) {
                             if (cover != null) {
                                 AsyncImage(
@@ -292,7 +379,6 @@ fun MobilefhotosApp(
                     }
                 }
             } else {
-                // Pictures / Opened Album Grid with Pinch-to-Zoom Columns
                 Box(
                     Modifier.fillMaxSize().pointerInput(Unit) {
                         awaitEachGesture {
@@ -332,7 +418,9 @@ fun MobilefhotosApp(
                                     .clickable {
                                         selectedIndex = idx
                                         isVideoOpen.value = item.isVideo
-                                        server?.setMedia(item)
+                                        if (server?.currentUri != item.uri) {
+                                            server?.setMedia(item)
+                                        }
                                     }
                             ) {
                                 AsyncImage(
@@ -355,12 +443,10 @@ fun MobilefhotosApp(
             }
         }
 
-        // Floating Bottom Navigation Pill (Pictures | Albums | Menu)
         if (selectedIndex == null) {
             Row(
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(pillBg)
+                    .clip(RoundedCornerShape(50)).background(pillBg)
                     .border(1.dp, cardBorder, RoundedCornerShape(50))
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -372,13 +458,8 @@ fun MobilefhotosApp(
                         Modifier.clip(RoundedCornerShape(50))
                             .background(if (active) pillActive else Color.Transparent)
                             .clickable {
-                                if (tab == "Menu") {
-                                    showMenuSheet = !showMenuSheet
-                                } else {
-                                    showMenuSheet = false
-                                    currentTab = tab
-                                    openedAlbum = null
-                                }
+                                if (tab == "Menu") showMenuSheet = !showMenuSheet
+                                else { showMenuSheet = false; currentTab = tab; openedAlbum = null }
                             }
                             .padding(horizontal = 22.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
@@ -390,20 +471,13 @@ fun MobilefhotosApp(
             }
         }
 
-        // Menu Bottom Sheet (Videos, Photos, Recent, Sort by Date & Size)
         if (showMenuSheet && selectedIndex == null) {
-            Box(
-                Modifier.fillMaxSize().background(Color(0x88000000))
-                    .clickable { showMenuSheet = false }
-            ) {
+            Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable { showMenuSheet = false }) {
                 Column(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                        .padding(14.dp)
-                        .clip(RoundedCornerShape(26.dp))
-                        .background(sheetBg)
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(14.dp)
+                        .clip(RoundedCornerShape(26.dp)).background(sheetBg)
                         .border(1.dp, cardBorder, RoundedCornerShape(26.dp))
-                        .clickable(enabled = false) {}
-                        .padding(20.dp)
+                        .clickable(enabled = false) {}.padding(20.dp)
                 ) {
                     Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
                         listOf(
@@ -415,48 +489,32 @@ fun MobilefhotosApp(
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier.clickable {
-                                    mediaFilter = filt
-                                    currentTab = "Pictures"
-                                    openedAlbum = null
-                                    showMenuSheet = false
+                                    mediaFilter = filt; currentTab = "Pictures"; openedAlbum = null; showMenuSheet = false
                                 }
                             ) {
                                 Box(
-                                    Modifier.size(52.dp).clip(CircleShape)
-                                        .background(if (sel) accentColor else iconCircleBg),
+                                    Modifier.size(52.dp).clip(CircleShape).background(if (sel) accentColor else iconCircleBg),
                                     contentAlignment = Alignment.Center
-                                ) {
-                                    Text(ico, color = if (sel) Color.White else textPrimary, fontSize = 20.sp)
-                                }
+                                ) { Text(ico, color = if (sel) Color.White else textPrimary, fontSize = 20.sp) }
                                 Spacer(Modifier.height(6.dp))
                                 Text(label, color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
-
                     Spacer(Modifier.height(18.dp))
                     Text("Sort by (Date & Size)", color = textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(10.dp))
-
                     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
                         SortMode.values().forEach { mode ->
                             val sel = sortMode == mode
                             Box(
                                 Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
                                     .background(if (sel) accentColor else iconCircleBg)
-                                    .clickable {
-                                        sortMode = mode
-                                        showMenuSheet = false
-                                    }
+                                    .clickable { sortMode = mode; showMenuSheet = false }
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    mode.label,
-                                    color = if (sel) Color.White else textPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                Text(mode.label, color = if (sel) Color.White else textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -506,7 +564,9 @@ fun MobilefhotosApp(
                     val curItem = displayedMedia[pager.currentPage]
                     isVideoOpen.value = curItem.isVideo
                     scale = 1f; offX = 0f; offY = 0f; tvRot = 0; isScrubbing = false
-                    server?.setMedia(curItem)
+                    if (server?.currentUri != curItem.uri) {
+                        server?.setMedia(curItem)
+                    }
                 }
             }
 
@@ -548,9 +608,7 @@ fun MobilefhotosApp(
                                         if ((pointers >= 2 || scale > 1.02f) && !isScrubbing) {
                                             val newScale = (scale * zoom).coerceIn(1f, 5f)
                                             if (newScale > 1.02f) {
-                                                scale = newScale
-                                                offX += pan.x
-                                                offY += pan.y
+                                                scale = newScale; offX += pan.x; offY += pan.y
                                             } else {
                                                 scale = 1f; offX = 0f; offY = 0f
                                             }
@@ -565,6 +623,7 @@ fun MobilefhotosApp(
                         if (item.isVideo) {
                             VideoPlayerSynced(
                                 uri = item.uri, server = server, tvVolume = tvVolumeState.value,
+                                controlMode = controlMode, tvPosMs = tvPosMs, tvDurMs = tvDurMs, tvPlaying = tvPlaying,
                                 scale = scale, offX = offX, offY = offY,
                                 isActive = p == pager.currentPage, showUi = showUi,
                                 onToggleUi = { showUi = !showUi },
@@ -594,9 +653,8 @@ fun MobilefhotosApp(
                                         detectTapGestures(
                                             onTap = { showUi = !showUi },
                                             onDoubleTap = { tap ->
-                                                if (scale > 1.1f) {
-                                                    scale = 1f; offX = 0f; offY = 0f
-                                                } else {
+                                                if (scale > 1.1f) { scale = 1f; offX = 0f; offY = 0f }
+                                                else {
                                                     scale = 2.6f
                                                     offX = ((boxSize.width / 2f) - tap.x) * 1.4f
                                                     offY = ((boxSize.height / 2f) - tap.y) * 1.4f
@@ -627,37 +685,34 @@ fun MobilefhotosApp(
                 }
 
                 if (showUi) {
-                    Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(16.dp), Arrangement.SpaceBetween) {
+                    Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(14.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                         Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
                             .clickable {
                                 selectedIndex = null
                                 isVideoOpen.value = false
-                                server?.clearMedia()
+                                if (controlMode == "PHONE") server?.clearMedia()
                                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                            }.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                            Text("← Back", color = Color.White, fontWeight = FontWeight.Bold)
+                            }.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                            Text("← Back", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (scale > 1.05f) {
-                                Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
-                                    .clickable { scale = 1f; offX = 0f; offY = 0f; server?.setTransform(1f, 0f, 0f, tvRot) }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                    Text("Reset", color = Color(0xFFFF8A80), fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ControlModeToggle(controlMode) { mode ->
+                                controlMode = mode
+                                server?.controlMode = mode
                             }
                             Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
                                 .clickable {
                                     tvRot = (tvRot + 90) % 360
                                     server?.setTransform(scale, 0f, 0f, tvRot)
-                                }.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                Text("↻ TV", color = Color(0xFF64FFDA), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                }.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                Text("↻", color = Color(0xFF64FFDA), fontSize = 14.sp, fontWeight = FontWeight.Bold)
                             }
                             Box(Modifier.clip(RoundedCornerShape(50)).background(Color(0x88000000))
                                 .clickable {
                                     isLandscape = !isLandscape
                                     activity?.requestedOrientation = if (isLandscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                }.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                Text(if (isLandscape) "Portrait" else "Landscape", color = Color.White, fontSize = 13.sp)
+                                }.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                Text(if (isLandscape) "Port" else "Land", color = Color.White, fontSize = 12.sp)
                             }
                         }
                     }
@@ -669,7 +724,9 @@ fun MobilefhotosApp(
 
 @Composable
 fun VideoPlayerSynced(
-    uri: Uri, server: PhotoServer?, tvVolume: Float, scale: Float, offX: Float, offY: Float,
+    uri: Uri, server: PhotoServer?, tvVolume: Float,
+    controlMode: String, tvPosMs: Long, tvDurMs: Long, tvPlaying: Boolean,
+    scale: Float, offX: Float, offY: Float,
     isActive: Boolean, showUi: Boolean, onToggleUi: () -> Unit, onVideoRatio: (Float) -> Unit,
     onScrubbingChange: (Boolean) -> Unit,
     onPrev: () -> Unit, onNext: () -> Unit, onDoubleTapCenter: () -> Unit
@@ -677,66 +734,80 @@ fun VideoPlayerSynced(
     val context = LocalContext.current
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(true) }
-    var posMs by remember { mutableStateOf(0) }
-    var durMs by remember { mutableStateOf(1) }
+    var posMs by remember { mutableStateOf(0L) }
+    var durMs by remember { mutableStateOf(1L) }
     var isDragging by remember { mutableStateOf(false) }
-    var dragPosMs by remember { mutableStateOf(0) }
+    var dragPosMs by remember { mutableStateOf(0L) }
     var previewBmp by remember { mutableStateOf<Bitmap?>(null) }
     var boxW by remember { mutableStateOf(1) }
 
+    val isTvMode = controlMode == "TV"
+
     val retriever = remember(uri) {
-        MediaMetadataRetriever().apply {
-            try { setDataSource(context, uri) } catch (_: Exception) {}
-        }
+        MediaMetadataRetriever().apply { try { setDataSource(context, uri) } catch (_: Exception) {} }
     }
     DisposableEffect(uri) {
         onDispose { try { retriever.release() } catch (_: Exception) {} }
     }
 
-    LaunchedEffect(isDragging, dragPosMs / 350) {
+    LaunchedEffect(isDragging, dragPosMs / 350L) {
         if (isDragging) {
             val frame = withContext(Dispatchers.IO) {
-                try {
-                    retriever.getFrameAtTime(dragPosMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                } catch (_: Exception) { null }
+                try { retriever.getFrameAtTime(dragPosMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) } catch (_: Exception) { null }
             }
             if (frame != null) previewBmp = frame
         }
     }
 
-    LaunchedEffect(isActive) {
-        if (!isActive) videoViewRef?.pause()
-        while (isActive) {
-            videoViewRef?.let { vv ->
-                if (vv.duration > 0) durMs = vv.duration
-                if (!isDragging) posMs = vv.currentPosition
-                val srvPlaying = server?.isPlaying ?: isPlaying
-                if (srvPlaying != isPlaying) {
-                    isPlaying = srvPlaying
-                    if (isPlaying) vv.start() else vv.pause()
-                }
-            }
-            delay(200)
+    // Sync local VideoView cleanly when switching between TV and Phone mode
+    LaunchedEffect(isTvMode, isActive) {
+        val vv = videoViewRef
+        if (!isActive || isTvMode) {
+            vv?.pause()
+        } else {
+            if (tvPosMs > 0L) vv?.seekTo(tvPosMs.toInt())
+            isPlaying = tvPlaying
+            if (isPlaying) vv?.start() else vv?.pause()
         }
     }
 
+    LaunchedEffect(isActive, isTvMode) {
+        while (isActive) {
+            if (!isTvMode) {
+                videoViewRef?.let { vv ->
+                    if (vv.duration > 0) durMs = vv.duration.toLong()
+                    if (!isDragging) posMs = vv.currentPosition.toLong()
+                }
+            }
+            delay(250)
+        }
+    }
+
+    val effectivePos = if (isTvMode) tvPosMs else (if (isDragging) dragPosMs else posMs)
+    val effectiveDur = (if (isTvMode && tvDurMs > 0L) tvDurMs else durMs).coerceAtLeast(1L)
+    val effectivePlaying = if (isTvMode) tvPlaying else isPlaying
+
     Box(Modifier.fillMaxSize().onSizeChanged { boxW = it.width.coerceAtLeast(1) }
-        .pointerInput(uri) {
+        .pointerInput(uri, isTvMode) {
             detectTapGestures(
                 onTap = { onToggleUi() },
                 onDoubleTap = { tap ->
-                    when {
-                        tap.x < boxW * 0.32f -> {
-                            val np = (posMs - 10000).coerceAtLeast(0)
-                            posMs = np
-                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, tvVolume, np.toLong())
+                    if (isTvMode) {
+                        onDoubleTapCenter()
+                    } else {
+                        when {
+                            tap.x < boxW * 0.32f -> {
+                                val np = (posMs - 10000L).coerceAtLeast(0L)
+                                posMs = np
+                                videoViewRef?.seekTo(np.toInt()); server?.setVideoState(isPlaying, tvVolume, np)
+                            }
+                            tap.x > boxW * 0.68f -> {
+                                val np = (posMs + 10000L).coerceAtMost(effectiveDur)
+                                posMs = np
+                                videoViewRef?.seekTo(np.toInt()); server?.setVideoState(isPlaying, tvVolume, np)
+                            }
+                            else -> onDoubleTapCenter()
                         }
-                        tap.x > boxW * 0.68f -> {
-                            val np = (posMs + 10000).coerceAtMost(durMs)
-                            posMs = np
-                            videoViewRef?.seekTo(np); server?.setVideoState(isPlaying, tvVolume, np.toLong())
-                        }
-                        else -> onDoubleTapCenter()
                     }
                 }
             )
@@ -751,8 +822,9 @@ fun VideoPlayerSynced(
                         if (mp.videoWidth > 0 && mp.videoHeight > 0) {
                             onVideoRatio(mp.videoWidth.toFloat() / mp.videoHeight.toFloat())
                         }
-                        durMs = mp.duration.coerceAtLeast(1)
-                        start()
+                        durMs = mp.duration.toLong().coerceAtLeast(1L)
+                        if (tvPosMs > 0L) seekTo(tvPosMs.toInt())
+                        if (!isTvMode) start()
                     }
                     videoViewRef = this
                 }
@@ -766,26 +838,28 @@ fun VideoPlayerSynced(
         )
 
         if (showUi) {
-            Row(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalArrangement = Arrangement.spacedBy(36.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
-                    .clickable { onPrev() }, contentAlignment = Alignment.Center) {
-                    Text("⏮", color = Color.White, fontSize = 24.sp)
-                }
-                Box(Modifier.size(68.dp).clip(CircleShape).background(Color(0x77000000))
-                    .clickable {
-                        isPlaying = !isPlaying
-                        if (isPlaying) videoViewRef?.start() else videoViewRef?.pause()
-                        server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
-                    }, contentAlignment = Alignment.Center) {
-                    Text(if (isPlaying) "⏸" else "▶", color = Color.White, fontSize = 30.sp)
-                }
-                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
-                    .clickable { onNext() }, contentAlignment = Alignment.Center) {
-                    Text("⏭", color = Color.White, fontSize = 24.sp)
+            if (!isTvMode) {
+                Row(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalArrangement = Arrangement.spacedBy(36.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                        .clickable { onPrev() }, contentAlignment = Alignment.Center) {
+                        Text("⏮", color = Color.White, fontSize = 24.sp)
+                    }
+                    Box(Modifier.size(68.dp).clip(CircleShape).background(Color(0x77000000))
+                        .clickable {
+                            isPlaying = !isPlaying
+                            if (isPlaying) videoViewRef?.start() else videoViewRef?.pause()
+                            server?.setVideoState(isPlaying, tvVolume, posMs)
+                        }, contentAlignment = Alignment.Center) {
+                        Text(if (isPlaying) "⏸" else "▶", color = Color.White, fontSize = 30.sp)
+                    }
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0x55000000))
+                        .clickable { onNext() }, contentAlignment = Alignment.Center) {
+                        Text("⏭", color = Color.White, fontSize = 24.sp)
+                    }
                 }
             }
 
@@ -794,7 +868,21 @@ fun VideoPlayerSynced(
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                if (isDragging) {
+                if (isTvMode) {
+                    Box(
+                        Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp)
+                            .clip(RoundedCornerShape(50)).background(Color(0xAA1C1C1E))
+                            .border(1.dp, Color(0xFF34C759), RoundedCornerShape(50))
+                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            if (effectivePlaying) "📺 TV Remote Control ON • Playing" else "📺 TV Remote Control ON • Paused",
+                            color = Color(0xFF34C759), fontSize = 12.sp, fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                if (isDragging && !isTvMode) {
                     Box(
                         Modifier.align(Alignment.CenterHorizontally).padding(bottom = 12.dp)
                             .clip(RoundedCornerShape(14.dp)).background(Color(0xE6111111))
@@ -810,32 +898,36 @@ fun VideoPlayerSynced(
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text("${formatTime(dragPosMs)} / ${formatTime(durMs)}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("${formatTime(dragPosMs)} / ${formatTime(effectiveDur)}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
 
-                val displayPos = if (isDragging) dragPosMs else posMs
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                    Text(formatTime(displayPos), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text(formatTime(durMs), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(formatTime(effectivePos), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(formatTime(effectiveDur), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
                 Slider(
-                    value = displayPos.toFloat().coerceIn(0f, durMs.toFloat()),
+                    value = effectivePos.toFloat().coerceIn(0f, effectiveDur.toFloat()),
+                    enabled = !isTvMode,
                     onValueChange = { v ->
                         if (!isDragging) { isDragging = true; onScrubbingChange(true) }
-                        dragPosMs = v.toInt()
+                        dragPosMs = v.toLong()
                     },
                     onValueChangeFinished = {
                         posMs = dragPosMs
                         isDragging = false
                         onScrubbingChange(false)
-                        videoViewRef?.seekTo(posMs)
-                        server?.setVideoState(isPlaying, tvVolume, posMs.toLong())
+                        videoViewRef?.seekTo(posMs.toInt())
+                        server?.setVideoState(isPlaying, tvVolume, posMs)
                     },
-                    valueRange = 0f..durMs.toFloat(),
+                    valueRange = 0f..effectiveDur.toFloat(),
                     colors = SliderDefaults.colors(
-                        thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color(0x55FFFFFF)
+                        thumbColor = if (isTvMode) Color(0xFF34C759) else Color.White,
+                        activeTrackColor = if (isTvMode) Color(0xFF34C759) else Color.White,
+                        disabledThumbColor = Color(0xFF34C759),
+                        disabledActiveTrackColor = Color(0xFF34C759),
+                        inactiveTrackColor = Color(0x55FFFFFF)
                     )
                 )
             }

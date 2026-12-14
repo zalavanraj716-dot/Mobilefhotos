@@ -45,9 +45,11 @@ class TvActivity : Activity() {
 
     @Volatile private var currentIp = "192.168.43.1"
     @Volatile private var ignoredMediaTs = 0L
+    @Volatile private var currentControlMode = "PHONE"
     private var lastMediaTs = 0L
     private var lastZoomTs = 0L
     private var lastSeekTs = 0L
+    private var lastSyncSentMs = 0L
     private var currentIsVideo = false
     private var hdLoadedForTs = 0L
     private var mediaRatio = 1f
@@ -72,7 +74,6 @@ class TvActivity : Activity() {
             if (currentIsVideo) {
                 val p = player
                 if (p != null) {
-                    // Progressive speed: increases smoothly the longer button is held
                     val stepMs = when {
                         heldSec < 1.5f -> 10_000L
                         heldSec < 3.0f -> 25_000L
@@ -82,6 +83,7 @@ class TvActivity : Activity() {
                     val dur = p.duration.coerceAtLeast(1L)
                     val target = (p.currentPosition + dir * stepMs).coerceIn(0L, dur)
                     p.seekTo(target)
+                    pushTvSync(target, dur, p.playWhenReady)
                     val speedLabel = when {
                         heldSec < 1.5f -> "1x"
                         heldSec < 3.0f -> "2.5x"
@@ -92,7 +94,6 @@ class TvActivity : Activity() {
                 }
                 uiHandler.postDelayed(this, 320L)
             } else {
-                // Fast photo scroll while holding Left/Right
                 sendRemoteCmd(if (dir > 0) "next" else "prev")
                 showHud(if (dir > 0) "Next Photo ⏭" else "⏮ Previous Photo")
                 val delayMs = if (heldSec < 2.0f) 450L else 220L
@@ -107,7 +108,11 @@ class TvActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         currentIp = getGatewayIp()
 
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isFocusable = true; isFocusableInTouchMode = true }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
 
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -172,19 +177,23 @@ class TvActivity : Activity() {
         setContentView(root)
         root.requestFocus()
 
-        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 100, TimeUnit.MILLISECONDS)
+        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 150, TimeUnit.MILLISECONDS)
     }
 
     private fun showHud(msg: String) {
         uiHandler.removeCallbacks(hideHudRunnable)
         hudText.text = msg
         hudText.visibility = View.VISIBLE
-        uiHandler.postDelayed(hideHudRunnable, 1600L)
+        uiHandler.postDelayed(hideHudRunnable, 1700L)
     }
 
     private fun formatTime(ms: Long): String {
         val sec = (ms / 1000L).coerceAtLeast(0L)
-        return "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}"
+        else "$m:${s.toString().padStart(2, '0')}"
     }
 
     private fun sendRemoteCmd(cmd: String) {
@@ -199,24 +208,47 @@ class TvActivity : Activity() {
         }
     }
 
+    private fun pushTvSync(pos: Long, dur: Long, playing: Boolean) {
+        imgExecutor.execute {
+            try {
+                val pl = if (playing) "1" else "0"
+                val conn = (URL("http://$currentIp:8081/tv_sync?pos=$pos&dur=$dur&playing=$pl").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 800; readTimeout = 800
+                }
+                conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+            } catch (_: Exception) {}
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (loadingBox.visibility == View.VISIBLE) return super.dispatchKeyEvent(event)
 
-        // Center / OK / Play-Pause button -> Toggle Video Play/Pause
-        if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+        val isOk = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
+            code == KeyEvent.KEYCODE_NUMPAD_ENTER || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        val isLeftRight = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
+
+        if ((isOk || isLeftRight) && currentControlMode != "TV") {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                showHud("📱 Phone Control ON che • Phone ma 📺 TV mode ON karo")
+            }
+            return true
+        }
+
+        if (isOk) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && currentIsVideo) {
                 val p = player ?: return true
                 val nextPlay = !p.playWhenReady
                 p.playWhenReady = nextPlay
                 sendRemoteCmd(if (nextPlay) "play" else "pause")
+                pushTvSync(p.currentPosition, p.duration.coerceAtLeast(1L), nextPlay)
                 showHud(if (nextPlay) "▶ Play" else "⏸ Stop")
             }
             return true
         }
 
-        // Left / Right D-Pad buttons
-        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+        if (isLeftRight) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     holdKey = code
@@ -236,7 +268,6 @@ class TvActivity : Activity() {
                 val now = System.currentTimeMillis()
                 val dir = if (code == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1
 
-                // Double-tap detection (< 320ms)
                 if (lastTapKey == code && (now - lastTapTime) < 480L) {
                     pendingSingleTap?.let { uiHandler.removeCallbacks(it) }
                     lastTapKey = 0
@@ -246,6 +277,7 @@ class TvActivity : Activity() {
                             val dur = p.duration.coerceAtLeast(1L)
                             val target = (p.currentPosition + dir * 10_000L).coerceIn(0L, dur)
                             p.seekTo(target)
+                            pushTvSync(target, dur, p.playWhenReady)
                             showHud(if (dir > 0) "+10s ⏩  (${formatTime(target)})" else "⏪ -10s  (${formatTime(target)})")
                         }
                     } else {
@@ -258,19 +290,15 @@ class TvActivity : Activity() {
                 lastTapTime = now
 
                 if (!currentIsVideo) {
-                    // Photo: single press immediately changes photo
                     sendRemoteCmd(if (dir > 0) "next" else "prev")
                     showHud(if (dir > 0) "Next ⏭" else "⏮ Previous")
                 } else {
-                    // Video: wait briefly to ensure it's not a double-tap
                     val task = Runnable {
                         val isPaused = !(player?.playWhenReady ?: true)
                         if (isPaused) {
-                            // Video is stopped/paused -> single tap goes to Next/Prev photo or video
                             sendRemoteCmd(if (dir > 0) "next" else "prev")
                             showHud(if (dir > 0) "Next ⏭" else "⏮ Previous")
                         }
-                        // If video is playing -> single tap does nothing
                     }
                     pendingSingleTap = task
                     uiHandler.postDelayed(task, 490L)
@@ -333,6 +361,8 @@ class TvActivity : Activity() {
             val volume = json.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
             val seekMs = json.optLong("seekMs", 0L)
             val seekTs = json.optLong("seekTs", 0L)
+            val controlMode = json.optString("controlMode", "PHONE")
+            currentControlMode = controlMode
 
             if (!hasMedia || (ignoredMediaTs != 0L && mediaTs == ignoredMediaTs)) {
                 runOnUiThread {
@@ -349,12 +379,11 @@ class TvActivity : Activity() {
                 return
             }
 
-            if (ignoredMediaTs != 0L && mediaTs != ignoredMediaTs) {
-                ignoredMediaTs = 0L
-            }
+            if (ignoredMediaTs != 0L && mediaTs != ignoredMediaTs) ignoredMediaTs = 0L
 
             if (mediaTs != lastMediaTs) {
                 lastMediaTs = mediaTs
+                lastSeekTs = seekTs // Prevent bogus seekTo(0) right after loading
                 currentIsVideo = isVideo
                 hdLoadedForTs = 0L
                 currentRot = 0
@@ -430,13 +459,26 @@ class TvActivity : Activity() {
             }
 
             if (currentIsVideo) {
+                val now = System.currentTimeMillis()
                 runOnUiThread {
-                    if (player?.volume != volume) player?.volume = volume
-                    if (player?.playWhenReady != playing) player?.playWhenReady = playing
-                    if (seekTs != lastSeekTs) {
+                    val p = player ?: return@runOnUiThread
+                    if (p.volume != volume) p.volume = volume
+
+                    // Only apply Phone play/pause/seek when Phone is Master
+                    if (controlMode == "PHONE") {
+                        if (p.playWhenReady != playing) p.playWhenReady = playing
+                        if (seekTs != lastSeekTs) {
+                            lastSeekTs = seekTs
+                            if (abs(p.currentPosition - seekMs) > 900) p.seekTo(seekMs)
+                        }
+                    } else {
                         lastSeekTs = seekTs
-                        val cur = player?.currentPosition ?: 0L
-                        if (abs(cur - seekMs) > 800) player?.seekTo(seekMs)
+                    }
+
+                    // Always report live TV progress back to Phone every 500ms
+                    if (now - lastSyncSentMs >= 500L) {
+                        lastSyncSentMs = now
+                        pushTvSync(p.currentPosition, p.duration.coerceAtLeast(1L), p.playWhenReady)
                     }
                 }
             }
