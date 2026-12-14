@@ -16,6 +16,7 @@ class CastServerService : Service() {
     companion object {
         @Volatile var photoServer: PhotoServer? = null
         @Volatile var controlServer: ControlServer? = null
+        @Volatile var udpServer: UdpControlServer? = null
 
         @Synchronized
         fun getOrCreateServer(context: Context): PhotoServer {
@@ -25,6 +26,9 @@ class CastServerService : Service() {
             }
             if (controlServer == null) {
                 controlServer = ControlServer(photoServer!!, 8081).apply { try { start() } catch (_: Exception) {} }
+            }
+            if (udpServer == null) {
+                udpServer = UdpControlServer(photoServer!!, 8082).apply { try { start() } catch (_: Exception) {} }
             }
             return photoServer!!
         }

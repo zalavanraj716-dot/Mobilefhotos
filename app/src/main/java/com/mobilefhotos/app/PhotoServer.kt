@@ -15,6 +15,8 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 
 class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(port) {
     @Volatile var currentUri: Uri? = null
@@ -33,12 +35,10 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var stateTs: Long = 0L
     @Volatile var seekTs: Long = 0L
 
-    // "PHONE" = Phone controls TV | "TV" = TV Remote controls everything
     @Volatile var controlMode: String = "PHONE"
     @Volatile var remoteCmd: String = ""
     @Volatile var remoteCmdTs: Long = 0L
 
-    // Live feedback reported by TV
     @Volatile var tvPosMs: Long = 0L
     @Volatile var tvDurMs: Long = 0L
     @Volatile var tvPlaying: Boolean = false
@@ -83,35 +83,44 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         }
     }
 
+    fun buildStatusJson(): String {
+        return """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"controlMode":"$controlMode"}"""
+    }
+
+    fun handleRemoteCmd(cmd: String) {
+        if (cmd == "next" || cmd == "prev") {
+            remoteCmd = cmd
+            remoteCmdTs = System.currentTimeMillis()
+        } else if (cmd == "play") {
+            isPlaying = true; tvPlaying = true; stateTs = System.currentTimeMillis()
+        } else if (cmd == "pause") {
+            isPlaying = false; tvPlaying = false; stateTs = System.currentTimeMillis()
+        }
+    }
+
+    fun handleTvSync(pos: Long?, dur: Long?, pl: String?) {
+        if (pos != null) tvPosMs = pos.coerceAtLeast(0L)
+        if (dur != null && dur > 0L) tvDurMs = dur
+        if (pl != null) {
+            tvPlaying = (pl == "1" || pl == "true")
+            if (controlMode == "TV") isPlaying = tvPlaying
+        }
+        tvLastSeenMs = System.currentTimeMillis()
+    }
+
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
-            "/status" -> newFixedLengthResponse(
-                Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"controlMode":"$controlMode"}"""
-            )
+            "/status" -> newFixedLengthResponse(Response.Status.OK, "application/json", buildStatusJson())
             "/remote" -> {
-                val cmd = session.parameters["cmd"]?.firstOrNull() ?: ""
-                if (cmd == "next" || cmd == "prev") {
-                    remoteCmd = cmd
-                    remoteCmdTs = System.currentTimeMillis()
-                } else if (cmd == "play") {
-                    isPlaying = true; tvPlaying = true; stateTs = System.currentTimeMillis()
-                } else if (cmd == "pause") {
-                    isPlaying = false; tvPlaying = false; stateTs = System.currentTimeMillis()
-                }
+                handleRemoteCmd(session.parameters["cmd"]?.firstOrNull() ?: "")
                 newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
             }
             "/tv_sync" -> {
-                val pos = session.parameters["pos"]?.firstOrNull()?.toLongOrNull()
-                val dur = session.parameters["dur"]?.firstOrNull()?.toLongOrNull()
-                val pl = session.parameters["playing"]?.firstOrNull()
-                if (pos != null) tvPosMs = pos.coerceAtLeast(0L)
-                if (dur != null && dur > 0L) tvDurMs = dur
-                if (pl != null) {
-                    tvPlaying = (pl == "1" || pl == "true")
-                    if (controlMode == "TV") isPlaying = tvPlaying
-                }
-                tvLastSeenMs = System.currentTimeMillis()
+                handleTvSync(
+                    session.parameters["pos"]?.firstOrNull()?.toLongOrNull(),
+                    session.parameters["dur"]?.firstOrNull()?.toLongOrNull(),
+                    session.parameters["playing"]?.firstOrNull()
+                )
                 newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
             }
             "/media" -> {
@@ -185,9 +194,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                 }
             }
         } catch (_: Exception) {}
-        return try {
-            FileInputStream(pfd.fileDescriptor).channel.size()
-        } catch (_: Exception) { -1L }
+        return try { FileInputStream(pfd.fileDescriptor).channel.size() } catch (_: Exception) { -1L }
     }
 
     private fun serveVideoWithRange(session: IHTTPSession, uri: Uri): Response {
@@ -223,13 +230,13 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                         rem -= skipped
                     }
                 }
-                val bis = BufferedInputStream(fis, 131072)
+                val bis = BufferedInputStream(fis, 65536)
                 newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bis, len).apply {
                     addHeader("Accept-Ranges", "bytes")
                     addHeader("Content-Range", "bytes $start-$end/$fileLen")
                 }
             } else {
-                val bis = BufferedInputStream(fis, 131072)
+                val bis = BufferedInputStream(fis, 65536)
                 newFixedLengthResponse(Response.Status.OK, mime, bis, fileLen).apply {
                     addHeader("Accept-Ranges", "bytes")
                 }
@@ -246,5 +253,49 @@ class ControlServer(private val main: PhotoServer, port: Int = 8081) : NanoHTTPD
             "/status", "/remote", "/tv_sync" -> main.serve(session)
             else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Control Active")
         }
+    }
+}
+
+class UdpControlServer(private val main: PhotoServer, private val port: Int = 8082) {
+    @Volatile private var running = false
+    private var socket: DatagramSocket? = null
+
+    fun start() {
+        if (running) return
+        running = true
+        Thread {
+            try {
+                val sock = DatagramSocket(port)
+                socket = sock
+                val buf = ByteArray(1024)
+                while (running) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                    val replyStr = when {
+                        msg == "STATUS" -> main.buildStatusJson()
+                        msg.startsWith("REMOTE:") -> {
+                            main.handleRemoteCmd(msg.removePrefix("REMOTE:"))
+                            "OK"
+                        }
+                        msg.startsWith("SYNC:") -> {
+                            val parts = msg.removePrefix("SYNC:").split(":")
+                            if (parts.size >= 3) {
+                                main.handleTvSync(parts[0].toLongOrNull(), parts[1].toLongOrNull(), parts[2])
+                            }
+                            "OK"
+                        }
+                        else -> "OK"
+                    }
+                    val out = replyStr.toByteArray(Charsets.UTF_8)
+                    sock.send(DatagramPacket(out, out.size, pkt.address, pkt.port))
+                }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true; start() }
+    }
+
+    fun stop() {
+        running = false
+        try { socket?.close() } catch (_: Exception) {}
     }
 }

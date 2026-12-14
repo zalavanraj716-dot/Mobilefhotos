@@ -25,7 +25,10 @@ import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -55,6 +58,18 @@ class TvActivity : Activity() {
     private var mediaRatio = 1f
     private var currentRot = 0
 
+    // Smart Jump (Debounced Seek for 2.4 GHz Hotspot)
+    private var pendingSeekTargetMs: Long = -1L
+    private val commitSeekRunnable = Runnable {
+        val target = pendingSeekTargetMs
+        pendingSeekTargetMs = -1L
+        val p = player
+        if (target >= 0L && p != null && currentIsVideo) {
+            p.seekTo(target)
+            pushTvSync(target, p.duration.coerceAtLeast(1L), p.playWhenReady)
+        }
+    }
+
     // Remote D-Pad State
     private var lastTapKey = 0
     private var lastTapTime = 0L
@@ -72,27 +87,20 @@ class TvActivity : Activity() {
             val heldSec = (System.currentTimeMillis() - holdStartMs) / 1000f
 
             if (currentIsVideo) {
-                val p = player
-                if (p != null) {
-                    val stepMs = when {
-                        heldSec < 1.5f -> 10_000L
-                        heldSec < 3.0f -> 25_000L
-                        heldSec < 5.0f -> 50_000L
-                        else -> 90_000L
-                    }
-                    val dur = p.duration.coerceAtLeast(1L)
-                    val target = (p.currentPosition + dir * stepMs).coerceIn(0L, dur)
-                    p.seekTo(target)
-                    pushTvSync(target, dur, p.playWhenReady)
-                    val speedLabel = when {
-                        heldSec < 1.5f -> "1x"
-                        heldSec < 3.0f -> "2.5x"
-                        heldSec < 5.0f -> "5x"
-                        else -> "9x"
-                    }
-                    showHud("${if (dir > 0) "⏩" else "⏪"} $speedLabel  •  ${formatTime(target)} / ${formatTime(dur)}")
+                val stepMs = when {
+                    heldSec < 1.5f -> 10_000L
+                    heldSec < 3.0f -> 25_000L
+                    heldSec < 5.0f -> 50_000L
+                    else -> 90_000L
                 }
-                uiHandler.postDelayed(this, 320L)
+                val speedLabel = when {
+                    heldSec < 1.5f -> "1x"
+                    heldSec < 3.0f -> "2.5x"
+                    heldSec < 5.0f -> "5x"
+                    else -> "9x"
+                }
+                scheduleSmartSeek(dir * stepMs, "${if (dir > 0) "⏩" else "⏪"} $speedLabel")
+                uiHandler.postDelayed(this, 300L)
             } else {
                 sendRemoteCmd(if (dir > 0) "next" else "prev")
                 showHud(if (dir > 0) "Next Photo ⏭" else "⏮ Previous Photo")
@@ -121,8 +129,9 @@ class TvActivity : Activity() {
 
         textureView = TextureView(this).apply { visibility = View.GONE }
 
+        // Low-buffer LoadControl so 2.4 GHz Hotspot never gets saturated
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 15000, 1000, 2000)
+            .setBufferDurationsMs(2000, 6000, 1000, 1500)
             .build()
 
         player = ExoPlayer.Builder(this)
@@ -177,7 +186,18 @@ class TvActivity : Activity() {
         setContentView(root)
         root.requestFocus()
 
-        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 150, TimeUnit.MILLISECONDS)
+        pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 220, TimeUnit.MILLISECONDS)
+    }
+
+    private fun scheduleSmartSeek(deltaMs: Long, labelPrefix: String) {
+        val p = player ?: return
+        val dur = p.duration.coerceAtLeast(1L)
+        val base = if (pendingSeekTargetMs >= 0L) pendingSeekTargetMs else p.currentPosition
+        val target = (base + deltaMs).coerceIn(0L, dur)
+        pendingSeekTargetMs = target
+        showHud("$labelPrefix  •  ${formatTime(target)} / ${formatTime(dur)}")
+        uiHandler.removeCallbacks(commitSeekRunnable)
+        uiHandler.postDelayed(commitSeekRunnable, 420L)
     }
 
     private fun showHud(msg: String) {
@@ -196,28 +216,44 @@ class TvActivity : Activity() {
         else "$m:${s.toString().padStart(2, '0')}"
     }
 
+    private fun udpRequest(msg: String, timeoutMs: Int = 450): String? {
+        var sock: DatagramSocket? = null
+        return try {
+            sock = DatagramSocket()
+            sock.soTimeout = timeoutMs
+            val data = msg.toByteArray(Charsets.UTF_8)
+            val addr = InetAddress.getByName(currentIp)
+            sock.send(DatagramPacket(data, data.size, addr, 8082))
+            val buf = ByteArray(2048)
+            val resp = DatagramPacket(buf, buf.size)
+            sock.receive(resp)
+            String(resp.data, 0, resp.length, Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { sock?.close() } catch (_: Exception) {}
+        }
+    }
+
     private fun sendRemoteCmd(cmd: String) {
         imgExecutor.execute {
-            try {
-                val conn = (URL("http://$currentIp:8081/remote?cmd=$cmd").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 1000; readTimeout = 1000
-                }
-                conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-            } catch (_: Exception) {}
+            val ok = udpRequest("REMOTE:$cmd", 500)
+            if (ok == null) {
+                try {
+                    val conn = (URL("http://$currentIp:8081/remote?cmd=$cmd").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 1000; readTimeout = 1000
+                    }
+                    conn.inputStream.use { it.readBytes() }
+                    conn.disconnect()
+                } catch (_: Exception) {}
+            }
         }
     }
 
     private fun pushTvSync(pos: Long, dur: Long, playing: Boolean) {
         imgExecutor.execute {
-            try {
-                val pl = if (playing) "1" else "0"
-                val conn = (URL("http://$currentIp:8081/tv_sync?pos=$pos&dur=$dur&playing=$pl").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 800; readTimeout = 800
-                }
-                conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-            } catch (_: Exception) {}
+            val pl = if (playing) "1" else "0"
+            udpRequest("SYNC:$pos:$dur:$pl", 350)
         }
     }
 
@@ -263,7 +299,13 @@ class TvActivity : Activity() {
                 val wasLong = isLongPressing
                 holdKey = 0
                 isLongPressing = false
-                if (wasLong) return true
+                if (wasLong) {
+                    if (pendingSeekTargetMs >= 0L) {
+                        uiHandler.removeCallbacks(commitSeekRunnable)
+                        commitSeekRunnable.run()
+                    }
+                    return true
+                }
 
                 val now = System.currentTimeMillis()
                 val dir = if (code == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1
@@ -272,14 +314,7 @@ class TvActivity : Activity() {
                     pendingSingleTap?.let { uiHandler.removeCallbacks(it) }
                     lastTapKey = 0
                     if (currentIsVideo) {
-                        val p = player
-                        if (p != null) {
-                            val dur = p.duration.coerceAtLeast(1L)
-                            val target = (p.currentPosition + dir * 10_000L).coerceIn(0L, dur)
-                            p.seekTo(target)
-                            pushTvSync(target, dur, p.playWhenReady)
-                            showHud(if (dir > 0) "+10s ⏩  (${formatTime(target)})" else "⏪ -10s  (${formatTime(target)})")
-                        }
+                        scheduleSmartSeek(dir * 10_000L, if (dir > 0) "+10s ⏩" else "⏪ -10s")
                     } else {
                         sendRemoteCmd(if (dir > 0) "next" else "prev")
                     }
@@ -330,6 +365,7 @@ class TvActivity : Activity() {
             lastMediaTs = 0L
             lastZoomTs = 0L
             lastSeekTs = 0L
+            pendingSeekTargetMs = -1L
             currentIsVideo = false
             player?.stop()
             imageView.visibility = View.GONE
@@ -341,13 +377,20 @@ class TvActivity : Activity() {
         }
     }
 
+    private fun fetchStatusJson(): String {
+        val udpResp = udpRequest("STATUS", 450)
+        if (udpResp != null && udpResp.startsWith("{")) return udpResp
+        val conn = (URL("http://$currentIp:8081/status").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 1500; readTimeout = 1500
+        }
+        val text = conn.inputStream.bufferedReader().use { it.readText() }
+        conn.disconnect()
+        return text
+    }
+
     private fun pollPhone() {
         try {
-            val conn = (URL("http://$currentIp:8081/status").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 1500; readTimeout = 1500
-            }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
+            val text = fetchStatusJson()
             val json = JSONObject(text)
             val hasMedia = json.optBoolean("hasMedia", false)
             val isVideo = json.optBoolean("isVideo", false)
@@ -368,6 +411,7 @@ class TvActivity : Activity() {
                 runOnUiThread {
                     if (lastMediaTs != 0L) {
                         lastMediaTs = 0L
+                        pendingSeekTargetMs = -1L
                         currentIsVideo = false
                         player?.stop()
                         imageView.visibility = View.GONE
@@ -383,7 +427,8 @@ class TvActivity : Activity() {
 
             if (mediaTs != lastMediaTs) {
                 lastMediaTs = mediaTs
-                lastSeekTs = seekTs // Prevent bogus seekTo(0) right after loading
+                lastSeekTs = seekTs
+                pendingSeekTargetMs = -1L
                 currentIsVideo = isVideo
                 hdLoadedForTs = 0L
                 currentRot = 0
@@ -464,7 +509,6 @@ class TvActivity : Activity() {
                     val p = player ?: return@runOnUiThread
                     if (p.volume != volume) p.volume = volume
 
-                    // Only apply Phone play/pause/seek when Phone is Master
                     if (controlMode == "PHONE") {
                         if (p.playWhenReady != playing) p.playWhenReady = playing
                         if (seekTs != lastSeekTs) {
@@ -475,8 +519,7 @@ class TvActivity : Activity() {
                         lastSeekTs = seekTs
                     }
 
-                    // Always report live TV progress back to Phone every 500ms
-                    if (now - lastSyncSentMs >= 500L) {
+                    if (now - lastSyncSentMs >= 600L) {
                         lastSyncSentMs = now
                         pushTvSync(p.currentPosition, p.duration.coerceAtLeast(1L), p.playWhenReady)
                     }
