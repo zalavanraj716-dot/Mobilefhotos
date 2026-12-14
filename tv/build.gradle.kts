@@ -9,8 +9,8 @@ android {
         applicationId = "com.mobilefhotos.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 10
-        versionName = "3.8"
+        versionCode = 11
+        versionName = "3.9"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

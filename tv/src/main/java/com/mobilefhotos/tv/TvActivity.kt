@@ -107,7 +107,7 @@ class TvActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         currentIp = getGatewayIp()
 
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isFocusable = true; isFocusableInTouchMode = true }
 
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -170,6 +170,7 @@ class TvActivity : Activity() {
         })
         root.addView(loadingBox, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+        root.requestFocus()
 
         pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 100, TimeUnit.MILLISECONDS)
     }
@@ -236,7 +237,7 @@ class TvActivity : Activity() {
                 val dir = if (code == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1
 
                 // Double-tap detection (< 320ms)
-                if (lastTapKey == code && (now - lastTapTime) < 320L) {
+                if (lastTapKey == code && (now - lastTapTime) < 480L) {
                     pendingSingleTap?.let { uiHandler.removeCallbacks(it) }
                     lastTapKey = 0
                     if (currentIsVideo) {
@@ -272,7 +273,7 @@ class TvActivity : Activity() {
                         // If video is playing -> single tap does nothing
                     }
                     pendingSingleTap = task
-                    uiHandler.postDelayed(task, 330L)
+                    uiHandler.postDelayed(task, 490L)
                 }
                 return true
             }

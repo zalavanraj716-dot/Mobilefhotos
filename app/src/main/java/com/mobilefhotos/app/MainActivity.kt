@@ -472,7 +472,7 @@ fun MobilefhotosApp(
             var showVolHud by remember { mutableStateOf(false) }
             var isScrubbing by remember { mutableStateOf(false) }
 
-            LaunchedEffect(server) {
+            LaunchedEffect(server, displayedMedia) {
                 var handledCmdTs = server?.remoteCmdTs ?: 0L
                 while (true) {
                     val ts = server?.remoteCmdTs ?: 0L

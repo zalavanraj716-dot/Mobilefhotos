@@ -75,7 +75,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                 """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"remoteCmd":"$remoteCmd","remoteCmdTs":$remoteCmdTs}"""
             )
             "/remote" -> {
-                val cmd = session.parms["cmd"] ?: ""
+                val cmd = session.parameters["cmd"]?.firstOrNull() ?: ""
                 if (cmd == "next" || cmd == "prev") {
                     remoteCmd = cmd
                     remoteCmdTs = System.currentTimeMillis()
@@ -90,7 +90,7 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
             }
             "/media" -> {
                 val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
-                val hd = session.parms["hd"] == "1"
+                val hd = session.parameters["hd"]?.firstOrNull() == "1"
                 if (isVideo) serveVideoWithRange(session, uri) else servePhoto(uri, hd)
             }
             else -> newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Mobilefhotos Server Active")
@@ -156,8 +156,6 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                 ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Open error")
             val fileLen = pfd.statSize
             val range = session.headers["range"]
-            val chunkLimit = 2L * 1024L * 1024L // 2MB smart chunk for instant seek & 2hr videos
-
             val fis = object : FileInputStream(pfd.fileDescriptor) {
                 override fun close() {
                     try { super.close() } finally { try { pfd.close() } catch (_: Exception) {} }
@@ -166,9 +164,12 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
 
             if (range != null && range.startsWith("bytes=") && fileLen > 0) {
                 val parts = range.removePrefix("bytes=").split("-")
-                val start = parts[0].toLongOrNull() ?: 0L
-                val reqEnd = if (parts.size > 1 && parts[1].isNotEmpty()) parts[1].toLongOrNull() ?: (fileLen - 1) else (fileLen - 1)
-                val end = minOf(reqEnd, start + chunkLimit - 1, fileLen - 1)
+                val start = (parts[0].toLongOrNull() ?: 0L).coerceIn(0L, fileLen - 1)
+                val end = if (parts.size > 1 && parts[1].isNotEmpty()) {
+                    (parts[1].toLongOrNull() ?: (fileLen - 1)).coerceIn(start, fileLen - 1)
+                } else {
+                    fileLen - 1
+                }
                 val len = (end - start + 1).coerceAtLeast(1)
                 try { fis.channel.position(start) } catch (_: Exception) { fis.skip(start) }
                 val bis = BufferedInputStream(fis, 131072)
@@ -177,12 +178,9 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
                     addHeader("Content-Range", "bytes $start-$end/$fileLen")
                 }
             } else {
-                val end = minOf(chunkLimit - 1, fileLen - 1).coerceAtLeast(0)
-                val len = (end + 1).coerceAtLeast(1)
                 val bis = BufferedInputStream(fis, 131072)
-                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bis, len).apply {
+                newFixedLengthResponse(Response.Status.OK, mime, bis, fileLen).apply {
                     addHeader("Accept-Ranges", "bytes")
-                    addHeader("Content-Range", "bytes 0-$end/$fileLen")
                 }
             }
         } catch (e: Exception) {
