@@ -28,6 +28,8 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
     @Volatile var seekPosMs: Long = 0L
     @Volatile var stateTs: Long = 0L
     @Volatile var seekTs: Long = 0L
+    @Volatile var remoteCmd: String = ""
+    @Volatile var remoteCmdTs: Long = 0L
 
     @Volatile private var cachedUri1080: Uri? = null
     @Volatile private var cachedJpeg1080: ByteArray? = null
@@ -70,8 +72,22 @@ class PhotoServer(private val context: Context, port: Int = 8080) : NanoHTTPD(po
         return when (session.uri) {
             "/status" -> newFixedLengthResponse(
                 Response.Status.OK, "application/json",
-                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs}"""
+                """{"hasMedia":${currentUri != null},"isVideo":$isVideo,"mediaTs":$mediaTs,"zoomTs":$zoomTs,"scale":$zoomScale,"panX":$panX,"panY":$panY,"rot":$rotationDeg,"playing":$isPlaying,"volume":$volume,"stateTs":$stateTs,"seekMs":$seekPosMs,"seekTs":$seekTs,"remoteCmd":"$remoteCmd","remoteCmdTs":$remoteCmdTs}"""
             )
+            "/remote" -> {
+                val cmd = session.parms["cmd"] ?: ""
+                if (cmd == "next" || cmd == "prev") {
+                    remoteCmd = cmd
+                    remoteCmdTs = System.currentTimeMillis()
+                } else if (cmd == "play") {
+                    isPlaying = true
+                    stateTs = System.currentTimeMillis()
+                } else if (cmd == "pause") {
+                    isPlaying = false
+                    stateTs = System.currentTimeMillis()
+                }
+                newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
+            }
             "/media" -> {
                 val uri = currentUri ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No media")
                 val hd = session.parms["hd"] == "1"

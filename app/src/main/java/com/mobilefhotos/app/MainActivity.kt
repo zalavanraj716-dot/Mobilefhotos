@@ -472,6 +472,25 @@ fun MobilefhotosApp(
             var showVolHud by remember { mutableStateOf(false) }
             var isScrubbing by remember { mutableStateOf(false) }
 
+            LaunchedEffect(server) {
+                var handledCmdTs = server?.remoteCmdTs ?: 0L
+                while (true) {
+                    val ts = server?.remoteCmdTs ?: 0L
+                    if (ts != 0L && ts != handledCmdTs) {
+                        handledCmdTs = ts
+                        when (server?.remoteCmd) {
+                            "next" -> if (pager.currentPage < displayedMedia.lastIndex) {
+                                scope.launch { pager.scrollToPage(pager.currentPage + 1) }
+                            }
+                            "prev" -> if (pager.currentPage > 0) {
+                                scope.launch { pager.scrollToPage(pager.currentPage - 1) }
+                            }
+                        }
+                    }
+                    delay(120)
+                }
+            }
+
             LaunchedEffect(volumeHudTs.value) {
                 if (volumeHudTs.value > 0L) {
                     showVolHud = true
@@ -689,8 +708,13 @@ fun VideoPlayerSynced(
             videoViewRef?.let { vv ->
                 if (vv.duration > 0) durMs = vv.duration
                 if (!isDragging) posMs = vv.currentPosition
+                val srvPlaying = server?.isPlaying ?: isPlaying
+                if (srvPlaying != isPlaying) {
+                    isPlaying = srvPlaying
+                    if (isPlaying) vv.start() else vv.pause()
+                }
             }
-            delay(250)
+            delay(200)
         }
     }
 
