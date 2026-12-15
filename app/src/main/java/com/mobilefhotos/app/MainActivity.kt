@@ -285,6 +285,7 @@ fun MobilefhotosApp(
                         val title = when {
                             openedAlbum != null -> openedAlbum!!
                             currentTab == "Albums" -> "Albums"
+                            currentTab == "Google" -> "Google Photos"
                             mediaFilter == MediaFilter.VIDEOS -> "Videos"
                             mediaFilter == MediaFilter.PHOTOS -> "Photos"
                             else -> "Pictures"
@@ -367,7 +368,9 @@ fun MobilefhotosApp(
                 }
             }
 
-            if (!hasPerm) {
+            if (currentTab == "Google") {
+                GooglePhotosScreen(accentColor = accentColor, textPrimary = textPrimary)
+            } else if (!hasPerm) {
                 Box(Modifier.fillMaxSize(), Alignment.Center) {
                     Text("Gallery permission aapo", color = textPrimary)
                 }
@@ -483,7 +486,7 @@ fun MobilefhotosApp(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf("Pictures" to "🖼", "Albums" to "📁", "Menu" to "☰").forEach { (tab, icon) ->
+                listOf("Pictures" to "🖼", "Albums" to "📁", "Google" to "☁️", "Menu" to "☰").forEach { (tab, icon) ->
                     val active = (tab == currentTab && !showMenuSheet) || (tab == "Menu" && showMenuSheet)
                     Column(
                         Modifier.clip(RoundedCornerShape(50))
@@ -492,7 +495,7 @@ fun MobilefhotosApp(
                                 if (tab == "Menu") showMenuSheet = !showMenuSheet
                                 else { showMenuSheet = false; currentTab = tab; openedAlbum = null }
                             }
-                            .padding(horizontal = 22.dp, vertical = 8.dp),
+                            .padding(horizontal = 15.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(icon, fontSize = 16.sp)
