@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
@@ -183,6 +184,12 @@ fun MobilefhotosApp(
     var mediaFilter by remember { mutableStateOf(MediaFilter.ALL) }
     var sortMode by remember { mutableStateOf(SortMode.NEWEST) }
     var showMenuSheet by remember { mutableStateOf(false) }
+    var showDirectSheet by remember { mutableStateOf(false) }
+    val p2pHelper = remember { WifiDirectHelper(context) }
+    DisposableEffect(Unit) { onDispose { p2pHelper.release() } }
+    val p2pPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        p2pHelper.startDiscovery()
+    }
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
     var hasPerm by remember { mutableStateOf(checkPermission(context)) }
     var gridColumns by remember { mutableStateOf(3) }
@@ -291,9 +298,33 @@ fun MobilefhotosApp(
                         Text(sub, color = textSecondary, fontSize = 12.sp)
                     }
                 }
-                ControlModeToggle(controlMode) { mode ->
-                    controlMode = mode
-                    server?.controlMode = mode
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (p2pHelper.isConnected.value) Color(0xFF34C759).copy(alpha = 0.2f) else accentColor.copy(alpha = 0.16f))
+                            .border(1.dp, if (p2pHelper.isConnected.value) Color(0xFF34C759) else accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                            .clickable {
+                                showDirectSheet = true
+                                val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    arrayOf("android.permission.NEARBY_WIFI_DEVICES", "android.permission.ACCESS_FINE_LOCATION")
+                                } else {
+                                    arrayOf("android.permission.ACCESS_FINE_LOCATION")
+                                }
+                                p2pPermLauncher.launch(perms)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            if (p2pHelper.isConnected.value) "📡 TV OK" else "📡 Direct",
+                            color = if (p2pHelper.isConnected.value) Color(0xFF34C759) else accentColor,
+                            fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    ControlModeToggle(controlMode) { mode ->
+                        controlMode = mode
+                        server?.controlMode = mode
+                    }
                 }
             }
 
@@ -521,6 +552,64 @@ fun MobilefhotosApp(
                 }
             }
         }
+        if (showDirectSheet && selectedIndex == null) {
+            Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable { showDirectSheet = false }) {
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(14.dp)
+                        .clip(RoundedCornerShape(26.dp)).background(sheetBg)
+                        .border(1.dp, cardBorder, RoundedCornerShape(26.dp))
+                        .clickable(enabled = false) {}.padding(20.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text("📡 Wi-Fi Direct (હોટસ્પોટ વગર)", color = textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("✕", color = textSecondary, fontSize = 18.sp, modifier = Modifier.clickable { showDirectSheet = false }.padding(4.dp))
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(p2pHelper.statusText.value, color = accentColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(accentColor)
+                                .clickable { p2pHelper.startDiscovery() }.padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) { Text("🔄 Scan TV", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+
+                        if (p2pHelper.isConnected.value) {
+                            Box(
+                                Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Color(0xFFE53935))
+                                    .clickable { p2pHelper.disconnect() }.padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) { Text("Disconnect", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                        } else {
+                            Box(
+                                Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(iconCircleBg)
+                                    .clickable { try { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) } catch (_: Exception) {} }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) { Text("📶 Wi-Fi Settings", color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
+
+                    if (p2pHelper.peers.value.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        p2pHelper.peers.value.take(5).forEach { dev ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                    .clip(RoundedCornerShape(12.dp)).background(iconCircleBg)
+                                    .clickable { p2pHelper.connectTo(dev) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                Arrangement.SpaceBetween, Alignment.CenterVertically
+                            ) {
+                                Text("📺 ${dev.deviceName.ifBlank { dev.deviceAddress }}", color = textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Connect →", color = accentColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         selectedIndex?.let { start ->
             val pager = rememberPagerState(initialPage = start) { displayedMedia.size }
             var scale by remember { mutableStateOf(1f) }

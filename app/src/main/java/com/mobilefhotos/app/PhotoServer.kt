@@ -273,6 +273,7 @@ class UdpControlServer(private val main: PhotoServer, private val port: Int = 80
                     sock.receive(pkt)
                     val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
                     val replyStr = when {
+                        msg == "DISCOVER" -> "MOBILEFHOTOS_OK"
                         msg == "STATUS" -> main.buildStatusJson()
                         msg.startsWith("REMOTE:") -> {
                             main.handleRemoteCmd(msg.removePrefix("REMOTE:"))

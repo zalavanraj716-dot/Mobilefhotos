@@ -1,11 +1,18 @@
 package com.mobilefhotos.tv
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.wifi.WifiManager
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -47,6 +54,13 @@ class TvActivity : Activity() {
     private val controlExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
+    // Wi-Fi Direct
+    private var p2pManager: WifiP2pManager? = null
+    private var p2pChannel: WifiP2pManager.Channel? = null
+    private var p2pReceiver: BroadcastReceiver? = null
+    @Volatile private var p2pOwnerIp: String? = null
+    private var lastP2pScanMs = 0L
+
     @Volatile private var currentIp = "192.168.43.1"
     @Volatile private var ignoredMediaTs = 0L
     @Volatile private var currentControlMode = "PHONE"
@@ -59,7 +73,7 @@ class TvActivity : Activity() {
     private var mediaRatio = 1f
     private var currentRot = 0
 
-    // Smart Jump (Debounced Seek for 2.4 GHz Hotspot)
+    // Smart Jump (Debounced Seek)
     private var pendingSeekTargetMs: Long = -1L
     private val commitSeekRunnable = Runnable {
         val target = pendingSeekTargetMs
@@ -130,7 +144,6 @@ class TvActivity : Activity() {
 
         textureView = TextureView(this).apply { visibility = View.GONE }
 
-        // Low-buffer LoadControl so 2.4 GHz Hotspot never gets saturated
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(4000, 12000, 1500, 2500)
             .build()
@@ -169,7 +182,7 @@ class TvActivity : Activity() {
             indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#007AFF"))
         }
         statusText = TextView(this).apply {
-            text = "Loading..."
+            text = "Connecting... (Hotspot અથવા Wi-Fi Direct)"
             setTextColor(Color.parseColor("#222222"))
             textSize = 18f
             gravity = Gravity.CENTER
@@ -187,7 +200,70 @@ class TvActivity : Activity() {
         setContentView(root)
         root.requestFocus()
 
+        initWifiDirect()
         pollExecutor.scheduleWithFixedDelay({ pollPhone() }, 0, 220, TimeUnit.MILLISECONDS)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun initWifiDirect() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val need = mutableListOf<String>()
+            if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != PackageManager.PERMISSION_GRANTED) {
+                need.add("android.permission.ACCESS_FINE_LOCATION")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") != PackageManager.PERMISSION_GRANTED
+            ) {
+                need.add("android.permission.NEARBY_WIFI_DEVICES")
+            }
+            if (need.isNotEmpty()) {
+                try { requestPermissions(need.toTypedArray(), 901) } catch (_: Exception) {}
+            }
+        }
+        try {
+            p2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+            p2pChannel = p2pManager?.initialize(this, mainLooper, null)
+            p2pReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent) {
+                    if (intent.action == WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) {
+                        try {
+                            p2pManager?.requestConnectionInfo(p2pChannel) { info ->
+                                if (info != null && info.groupFormed) {
+                                    if (!info.isGroupOwner && info.groupOwnerAddress?.hostAddress != null) {
+                                        p2pOwnerIp = info.groupOwnerAddress.hostAddress
+                                        currentIp = p2pOwnerIp!!
+                                    } else {
+                                        p2pOwnerIp = null
+                                    }
+                                } else {
+                                    p2pOwnerIp = null
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+                addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(p2pReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(p2pReceiver, filter)
+            }
+            startP2pDiscover()
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startP2pDiscover() {
+        val now = System.currentTimeMillis()
+        if (now - lastP2pScanMs < 12_000L) return
+        lastP2pScanMs = now
+        try {
+            p2pManager?.discoverPeers(p2pChannel, null)
+        } catch (_: Exception) {}
     }
 
     private fun scheduleSmartSeek(deltaMs: Long, labelPrefix: String) {
@@ -217,13 +293,13 @@ class TvActivity : Activity() {
         else "$m:${s.toString().padStart(2, '0')}"
     }
 
-    private fun udpRequest(msg: String, timeoutMs: Int = 450): String? {
+    private fun udpRequest(msg: String, timeoutMs: Int = 450, targetIp: String = currentIp): String? {
         var sock: DatagramSocket? = null
         return try {
             sock = DatagramSocket()
             sock.soTimeout = timeoutMs
             val data = msg.toByteArray(Charsets.UTF_8)
-            val addr = InetAddress.getByName(currentIp)
+            val addr = InetAddress.getByName(targetIp)
             sock.send(DatagramPacket(data, data.size, addr, 8082))
             val buf = ByteArray(2048)
             val resp = DatagramPacket(buf, buf.size)
@@ -527,17 +603,42 @@ class TvActivity : Activity() {
                 }
             }
         } catch (_: Exception) {
-            currentIp = getGatewayIp()
+            startP2pDiscover()
+            currentIp = p2pOwnerIp ?: discoverPhoneIp() ?: getGatewayIp()
             runOnUiThread {
                 if (lastMediaTs == 0L) {
                     loadingBox.visibility = View.VISIBLE
-                    statusText.text = "Connecting to Phone..."
+                    statusText.text = "Connecting... (Hotspot અથવા Wi-Fi Direct)"
                 }
             }
         }
     }
 
+    private fun discoverPhoneIp(): String? {
+        for (target in listOf("192.168.49.1", "192.168.49.255", "255.255.255.255")) {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket().apply {
+                    broadcast = true
+                    soTimeout = 450
+                }
+                val data = "DISCOVER".toByteArray(Charsets.UTF_8)
+                sock.send(DatagramPacket(data, data.size, InetAddress.getByName(target), 8082))
+                val buf = ByteArray(128)
+                val resp = DatagramPacket(buf, buf.size)
+                sock.receive(resp)
+                val msg = String(resp.data, 0, resp.length, Charsets.UTF_8).trim()
+                if (msg == "MOBILEFHOTOS_OK") return resp.address.hostAddress
+            } catch (_: Exception) {
+            } finally {
+                try { sock?.close() } catch (_: Exception) {}
+            }
+        }
+        return null
+    }
+
     override fun onDestroy() {
+        p2pReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         uiHandler.removeCallbacksAndMessages(null)
         pollExecutor.shutdownNow()
         imgExecutor.shutdownNow()
